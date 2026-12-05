@@ -9,7 +9,7 @@ use dekopon_capability::{
     StorageScope, broker::AuthorizationGate,
 };
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ExternalSubject, InvocationId, PrincipalId, ProviderId, TraceId,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject, TraceId,
 };
 use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
 use serde_json::Value;
@@ -46,7 +46,7 @@ pub fn registry_loads() -> u64 {
 
 pub struct Broker {
     shared: &'static Shared,
-    subject: ExternalSubject,
+    subject: Subject,
     invocation: AtomicU64,
     _serial: tokio::sync::OwnedMutexGuard<()>,
     bytes_before: u64,
@@ -118,7 +118,7 @@ pub async fn broker() -> Broker {
     let id = TEST.fetch_add(1, Ordering::Relaxed);
     Broker {
         shared,
-        subject: format!("slack.t0123abc.u{id:08x}")
+        subject: format!("drn:slack:user:t0123abc:u{id:08x}")
             .parse()
             .expect("test subject"),
         invocation: AtomicU64::new(0),
@@ -214,7 +214,7 @@ impl Broker {
                 "testkit-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                ContinuityPolicy::Stable,
+                ContinuityPolicy::Relaxed,
                 b"testkit-authority".to_vec(),
             ))
             .map_err(host)?;
@@ -231,7 +231,7 @@ impl Broker {
                 provider,
                 "testkit-decision".into(),
                 "testkit-broker".parse::<PrincipalId>().map_err(host)?,
-                "testkit-policy".into(),
+                "7cc998dc813b1bd381621a5597e425437409862c7a8a426eac66c4bb66670e6a".into(),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms: BrokerHostLimits::default().max_timeout.as_millis() as u64,
@@ -241,6 +241,7 @@ impl Broker {
                         access: StorageAccess::ReadWrite,
                         scope: StorageScope::PrivateConversation,
                         retention: Default::default(),
+                        namespace: None,
                     }),
                     secret_use: None,
                 },
@@ -284,7 +285,7 @@ impl Broker {
         let result = self
             .shared
             .registry
-            .invoke_with_storage(authorized, None, Some(grant), assets)
+            .invoke_with_storage(authorized, None, Some(grant), Default::default(), assets)
             .await;
         if let Some(feeder) = feeder {
             feeder.join().map_err(|_| host("stdin feeder panicked"))?;

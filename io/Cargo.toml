@@ -12,7 +12,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-dekopon-provider-sdk = "=0.33.0"
+dekopon-provider-sdk = "=0.106.0"
 
 # dekopon-agents/turso, branch `dekopon`. The fork carries only what
 # wasm32-unknown-unknown needs; see that commit for the upstreamable split.

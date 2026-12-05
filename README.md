@@ -144,7 +144,7 @@ versions and the build is meant to be reproducible:
 
 ```console
 rustup toolchain install 1.98.1 --profile minimal
-cargo install wasm-tools --version 1.259.0 --locked
+cargo install wasm-tools --version 1.264.0 --locked
 ../provider-workflows/build.sh
 ```
 
