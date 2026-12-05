@@ -19,7 +19,7 @@ clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-dekopon-provider-sdk = "=0.33.0"
+dekopon-provider-sdk = "=0.106.0"
 dekopon-turso-sql-io = { path = "io" }
 
 # Three getrandom majors are genuinely in the graph (0.2 via aes-gcm, 0.3 via
@@ -30,11 +30,11 @@ getrandom03 = { package = "getrandom", version = "0.3" }
 getrandom04 = { package = "getrandom", version = "0.4" }
 
 [dev-dependencies]
-dekopon-provider-sdk-testkit = "=0.33.0"
-dekopon-broker-host = "=0.33.0"
-dekopon-capability = "=0.33.0"
-dekopon-core = "=0.33.0"
-dekopon-storage-host = "=0.33.0"
+dekopon-provider-sdk-testkit = "=0.106.0"
+dekopon-broker-host = "=0.106.0"
+dekopon-capability = "=0.106.0"
+dekopon-core = "=0.106.0"
+dekopon-storage-host = "=0.106.0"
 tempfile = "3"
 divan = "0.1.21"
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
