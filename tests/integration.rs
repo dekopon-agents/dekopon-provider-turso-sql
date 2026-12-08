@@ -574,9 +574,6 @@ async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() 
     assert_eq!(rows(&output, 0), &vec![json!(["e"])], "{output}");
 }
 
-/// A failure inside `BEGIN` used to leave the transaction open, the closing checkpoint was then
-/// refused, and the frames committed earlier in the same call stayed in a log larger than one
-/// host read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfinished_transaction_keeps_the_calls_earlier_commits_readable() {
     let broker = broker().await;

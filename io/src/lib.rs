@@ -60,11 +60,6 @@ pub const PAGE_SIZE: u32 = 65_536;
 /// The per-connection page cache size.
 pub const CACHE_PAGES: u32 = 256;
 
-/// Run SQL with authorized storage and checkpoint the WAL before returning,
-/// including when the caller stops on an output error. A transaction left open
-/// is rolled back first, and fails the call with `open-transaction` when `run`
-/// itself succeeded. On failure, retain the original error even if rolling back
-/// or checkpointing also fails.
 pub fn with_database<T, E>(
     storage: Storage<DurableFiles>,
     error: impl Fn(&'static str, String) -> E,
