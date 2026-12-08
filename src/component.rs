@@ -23,7 +23,7 @@ const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 #[command(
     name = "turso",
     about = "Run SQL against the namespace database",
-    after_help = "One argument is one statement; a second statement after `;` is refused. `turso -` runs one piped statement. Wrap bulk writes in BEGIN/COMMIT."
+    after_help = "One argument is one statement; a second statement after `;` is refused. `turso -` runs one piped statement. Wrap bulk writes in BEGIN/COMMIT; a call that ends inside BEGIN is rolled back."
 )]
 pub struct Args {
     #[arg(value_name = "STATEMENT", required = true, allow_hyphen_values = true, trailing_var_arg = true, value_parser = sql_argument)]

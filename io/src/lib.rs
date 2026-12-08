@@ -61,8 +61,10 @@ pub const PAGE_SIZE: u32 = 65_536;
 pub const CACHE_PAGES: u32 = 256;
 
 /// Run SQL with authorized storage and checkpoint the WAL before returning,
-/// including when the caller stops on an output error. On failure, retain the
-/// original error even if checkpointing also fails.
+/// including when the caller stops on an output error. A transaction left open
+/// is rolled back first, and fails the call with `open-transaction` when `run`
+/// itself succeeded. On failure, retain the original error even if rolling back
+/// or checkpointing also fails.
 pub fn with_database<T, E>(
     storage: Storage<DurableFiles>,
     error: impl Fn(&'static str, String) -> E,
@@ -90,15 +92,27 @@ pub fn with_database<T, E>(
             .map_err(|(stage, detail)| error(stage, detail))?;
             run(&connection, &engine)
         })();
+        // The engine refuses to checkpoint inside an open transaction, so roll it
+        // back first or the frames committed earlier in this call stay in the WAL.
+        let open = !connection.get_auto_commit();
+        let rollback = if open {
+            checkpoint_sql(&connection, &engine, "ROLLBACK")
+        } else {
+            Ok(())
+        };
         // Turso does not checkpoint automatically. Never strand WAL frames when
         // stdout closes early or the user's SQL fails after earlier commits.
         let checkpoint = checkpoint_sql(&connection, &engine, "PRAGMA wal_checkpoint(TRUNCATE)");
-        match result {
-            Err(e) => Err(e),
-            Ok(value) => checkpoint
-                .map(|()| value)
-                .map_err(|(_, detail)| error("checkpoint", detail)),
+        let value = result?;
+        rollback.map_err(|(_, detail)| error("rollback", detail))?;
+        checkpoint.map_err(|(_, detail)| error("checkpoint", detail))?;
+        if open {
+            return Err(error(
+                "open-transaction",
+                "BEGIN without COMMIT; rolled back".to_owned(),
+            ));
         }
+        Ok(value)
     })
 }
 

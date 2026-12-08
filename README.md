@@ -39,6 +39,11 @@ invocation, including a pure `SELECT`, is refused for quota, and nothing can rec
 the log is itself the call that gets refused. Stay inside the budget, and wrap bulk loads in a
 transaction so that the budget is one page rather than one per statement.
 
+A call that ends inside `BEGIN` — a statement failed mid-transaction, or `COMMIT` never came — is
+rolled back before the closing checkpoint, so the statements that committed earlier in the same
+call are kept and the log is still truncated. The call fails either way: with the statement's own
+error, or with `open-transaction` ("BEGIN without COMMIT; rolled back") when every statement ran.
+
 ## The `turso` command word
 
 The provider contributes one word to the sandboxed shell. Every argument is one statement, in

@@ -573,3 +573,51 @@ async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() 
         .expect("the table reads");
     assert_eq!(rows(&output, 0), &vec![json!(["e"])], "{output}");
 }
+
+/// A failure inside `BEGIN` used to leave the transaction open, the closing checkpoint was then
+/// refused, and the frames committed earlier in the same call stayed in a log larger than one
+/// host read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_transaction_keeps_the_calls_earlier_commits_readable() {
+    let broker = broker().await;
+
+    let mut statements = vec!["CREATE TABLE note(body TEXT)"];
+    statements.extend(["INSERT INTO note VALUES('n')"; 6]);
+    statements.extend(["BEGIN", "INSERT INTO missing VALUES(1)"]);
+    broker
+        .invoke("turso.exec", exec(&statements))
+        .await
+        .expect_err("the insert into a missing table fails");
+
+    let output = broker
+        .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
+        .await
+        .expect("the earlier commits read back");
+    assert_eq!(rows(&output, 0), &vec![json!([6])], "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_begin_without_commit_is_rolled_back_and_reported() {
+    let broker = broker().await;
+    broker
+        .invoke("turso.exec", exec(&["CREATE TABLE note(body TEXT)"]))
+        .await
+        .expect("the table is created");
+
+    let error = broker
+        .invoke(
+            "turso.exec",
+            exec(&["BEGIN", "INSERT INTO note VALUES('x')"]),
+        )
+        .await
+        .expect_err("a transaction left open fails the call");
+    let (status, message) = error.provider_failure().expect("provider failure");
+    assert_eq!(status, 1, "{error}");
+    assert!(message.contains("BEGIN without COMMIT"), "{error}");
+
+    let output = broker
+        .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
+        .await
+        .expect("the table reads");
+    assert_eq!(rows(&output, 0), &vec![json!([0])], "{output}");
+}
