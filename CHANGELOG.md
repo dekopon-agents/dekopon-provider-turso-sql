@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2] - 2026-12-08
+
+### Fixed
+
+- turso refuses a second statement after a semicolon instead of silently running only the first.
+- A turso call that ends inside BEGIN is rolled back and checkpointed, so earlier commits in that call no longer strand the write-ahead log and lock the database.
+- serde_json 1.0.157 clears RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## [0.7.1] - 2026-12-06
 
 - Update the SDK and test harness to Dekopon 0.106.0 and patched Wasmtime.
