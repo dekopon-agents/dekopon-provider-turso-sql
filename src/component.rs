@@ -6,7 +6,7 @@ use dekopon_provider_sdk::provider::{
     self, Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
 };
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
-use io::turso_core::{Connection, IO, StepResult, Value as SqlValue};
+use io::turso_core::{Connection, Dialect, IO, SqliteDialect, StepResult, Value as SqlValue};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 #[command(
     name = "turso",
     about = "Run SQL against the namespace database",
-    after_help = "One argument is one statement. `turso -` runs one piped statement. Wrap bulk writes in BEGIN/COMMIT."
+    after_help = "One argument is one statement; a second statement after `;` is refused. `turso -` runs one piped statement. Wrap bulk writes in BEGIN/COMMIT."
 )]
 pub struct Args {
     #[arg(value_name = "STATEMENT", required = true, allow_hyphen_values = true, trailing_var_arg = true, value_parser = sql_argument)]
@@ -193,6 +193,14 @@ fn statements_of(input: &ExecInput) -> Result<Vec<String>, ExecError> {
             .to_ascii_lowercase();
         if REFUSED.contains(&leading.as_str()) {
             return Err(failure("refused", &format!("{leading} is not permitted")));
+        }
+        if let Ok((Some(_), end)) = SqliteDialect.parse(sql)
+            && !matches!(SqliteDialect.parse(&sql[end..]), Ok((None, _)))
+        {
+            return Err(failure(
+                "invalid-input",
+                "one statement per argument: a second statement follows `;`",
+            ));
         }
         statements.push(sql.to_owned());
     }

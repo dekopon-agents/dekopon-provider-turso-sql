@@ -534,3 +534,42 @@ async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot(
         .expect("the bulk load committed");
     assert_eq!(rows(&output, 0)[0], json!([1000]), "{output}");
 }
+
+/// `prepare` compiles only the first command and stops at the next token after `;`, so a second
+/// statement in one argument or one pipe would be dropped while the call reported success.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() {
+    let broker = broker().await;
+    broker
+        .invoke("turso.exec", exec(&["CREATE TABLE note(body TEXT)"]))
+        .await
+        .expect("the table is created");
+
+    let two = "INSERT INTO note VALUES('a'); INSERT INTO note VALUES('b')";
+    broker
+        .invoke("turso.exec", exec(&[two]))
+        .await
+        .expect_err("two statements in one argument are refused");
+    broker
+        .invoke_with_stdin(
+            "turso.exec",
+            json!({"statements": [], "stdin_statement": true}),
+            Some(two.as_bytes()),
+        )
+        .await
+        .expect_err("two piped statements are refused");
+    broker
+        .invoke_with_stdin(
+            "turso.exec",
+            json!({"statements": [], "stdin_statement": true}),
+            Some(b"INSERT INTO note VALUES('e');\n-- saved\n"),
+        )
+        .await
+        .expect("a trailing semicolon and comment are one statement");
+
+    let output = broker
+        .invoke("turso.exec", exec(&["SELECT body FROM note"]))
+        .await
+        .expect("the table reads");
+    assert_eq!(rows(&output, 0), &vec![json!(["e"])], "{output}");
+}

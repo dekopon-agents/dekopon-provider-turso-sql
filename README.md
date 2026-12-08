@@ -54,11 +54,11 @@ echo 'SELECT 1' | turso -
 
 `turso -` proposes only a stdin marker; after broker authorization it reads one bounded piped
 statement at invocation, rejecting an empty pipe before opening the database. It runs *one*
-statement, the piped value verbatim. It is not a script runner: `prepare`
-takes a single statement, and splitting a multi-statement file here would need a SQL-aware
-splitter — one that knows a semicolon inside a string literal is not a terminator — and would
-otherwise silently run only the first statement of what was piped. Send a script as one argument
-per statement instead.
+statement, the piped value verbatim. It is not a script runner: `prepare` compiles only the first
+statement it finds, so an argument or piped value holding a second statement after `;` is refused
+with `invalid-input` before the database is opened, and nothing in the call runs. The engine's own
+parser decides where a statement ends, so a trailing `;`, whitespace or `-- comment` is fine and a
+`;` inside a string literal is not a separator. Send a script as one argument per statement instead.
 
 ## What the engine actually does
 
