@@ -128,7 +128,7 @@ providers:
   - /opt/dekopon/providers
 ```
 
-It is not shipped in the Dekopon container image. An 11 MB SQL engine is not something every
+It is not shipped in the Dekopon container image. An 8 MB SQL engine is not something every
 deployment should carry, so fetch the release asset for the tag you want and stage it yourself.
 
 ## Building
@@ -157,9 +157,10 @@ cargo install wasm-tools --version 1.264.0 --locked
 ([`dekopon-agents/provider-workflows`](https://github.com/dekopon-agents/provider-workflows)). It
 pins `rustc` and `wasm-tools` exactly, normalizes `-Cmetadata`, remaps the source root,
 `CARGO_HOME`, and the sysroot out of the output, builds with `-Ccodegen-units=1`, and then fails if
-any local path survived into the component. It keeps the `dekopon-provider-repro-v1` metadata
-domain the in-tree build used, so a component built here is byte-identical to the one dekopon used
-to ship.
+any local path survived into the component. The size options (fat LTO, `opt-level = "z"`, stripped
+symbols) come from `[profile.release]` in `Cargo.toml`. It keeps the `dekopon-provider-repro-v1`
+metadata domain the in-tree build used, so a component built here is byte-identical to the one
+dekopon used to ship.
 
 Native checks must not see `rustflags`; the wasm ones must:
 
@@ -187,10 +188,12 @@ regardless via `loom`, `shuttle`, and `iana-time-zone-haiku` because the lockfil
 `cfg`-agnostic. Both a `cargo tree -i cc` gate and a lockfile grep fail forever.
 
 Gate the artifact instead. With `pure-rust` selected, aegis's build script returns before it
-invokes `cc::Build`, so no C ever enters the module — and that is directly observable:
+invokes `cc::Build`, so no C ever enters the module — and that is directly observable in a build
+that keeps the producers section, which the release profile's `strip = "symbols"` removes:
 
 ```console
-wasm-tools metadata show turso-sql-provider.wasm
+CARGO_PROFILE_RELEASE_STRIP=none ../provider-workflows/build.sh /tmp/unstripped.wasm
+wasm-tools metadata show /tmp/unstripped.wasm
 ```
 
 Every `processed-by` row must be `rustc`, `wit-component`, or `wit-bindgen-rust`. A `clang` row
