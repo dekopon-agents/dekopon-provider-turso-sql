@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.3] - 2026-12-15
+
+- Release builds are size-optimized: the component is about a third smaller, with no behavior change.
+
 ## [0.7.2] - 2026-12-08
 
 ### Fixed
