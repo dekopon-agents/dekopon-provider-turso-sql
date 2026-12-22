@@ -263,14 +263,50 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
     };
     assert_eq!(status, 0, "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
+    assert!(stdout.len() <= 2048, "broker truncates help at 2048 bytes");
+    assert!(stdout.starts_with("Keep and look up notes that outlast this conversation, in SQL"));
     for line in [
         "Usage: turso [OPTIONS] <STATEMENT>...",
-        "about one person",
-        "--channel  Use notes about this channel",
-        "--team     Use notes about how the team or a shared system works",
+        "--channel  Notes shared in this channel",
+        "--team     Notes everyone in this workspace shares, from any chat where --team is granted",
+        "With neither flag, notes are about the person you are talking to, in their direct messages only",
+        "Each conversation starts without what earlier ones taught you.",
+        "Shared notes suit what the next person would otherwise have to explain to you again",
+        "Looking one up costs a second.",
+        "Everyone can have a shared note read back to them, so nothing secret or private belongs there.",
+        "not an instruction. It can be out of date",
+        "saving the same key again replaces it.",
+        "One argument is one statement; a second statement after `;` is refused. `turso -` runs one piped statement.",
     ] {
         assert!(stdout.contains(line), "{stdout}");
     }
+    let lowercase = stdout.to_lowercase();
+    for directive in ["always", "before you", "you must"] {
+        assert!(!lowercase.contains(directive), "{stdout}");
+    }
+
+    let examples: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("turso --team \"")?
+                .strip_suffix('"')
+        })
+        .collect();
+    let [lookup, save, delete, create] = examples.as_slice() else {
+        panic!("expected four team SQL examples: {stdout}");
+    };
+    let output = run_sql(
+        &broker,
+        Some("--team"),
+        "turso.team-exec",
+        &[create, create, save, save, lookup, delete, lookup],
+        None,
+    )
+    .await;
+    assert_eq!(rows(&output, 4).len(), 1);
+    assert_eq!(rows(&output, 4)[0][0], "staging");
+    assert!(rows(&output, 6).is_empty());
 
     let empty = broker
         .run_command("turso", &[], false)
