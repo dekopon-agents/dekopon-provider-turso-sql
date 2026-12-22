@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.0] - 2026-12-22
+
+### Added
+
+- `turso --channel` and `turso --team` propose `turso.channel-exec` and `turso.team-exec`, so a deployment can grant shared notes separately. Plain `turso` still proposes `turso.exec`, and neither new capability works without its own storage constraints and permit.
+
+### Changed
+
+- `turso --help` says what a note is for, who can read it back, what to keep out of it, and gives runnable examples.
+
 ## [0.7.3] - 2026-12-15
 
 - Release builds are size-optimized: the component is about a third smaller, with no behavior change.
