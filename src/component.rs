@@ -22,15 +22,27 @@ const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 #[derive(Parser)]
 #[command(
     name = "turso",
-    about = "Run SQL against the namespace database",
-    after_help = "One argument is one statement; a second statement after `;` is refused. `turso -` runs one piped statement. Wrap bulk writes in BEGIN/COMMIT; a call that ends inside BEGIN is rolled back."
+    about = "Run SQL on notes about one person by default",
+    after_help = "Choose at most one store flag before the SQL. Pass one statement per argument.
+Use - for one piped statement, e.g. echo 'SELECT 1' | turso --channel -
+Each commit writes a full page. Wrap bulk writes in BEGIN/COMMIT.
+An unfinished transaction rolls back."
 )]
 pub struct Args {
+    /// Use notes about this channel
+    #[arg(long, conflicts_with = "team")]
+    channel: bool,
+    /// Use notes about how the team or a shared system works
+    #[arg(long)]
+    team: bool,
     #[arg(value_name = "STATEMENT", required = true, allow_hyphen_values = true, trailing_var_arg = true, value_parser = sql_argument)]
     statements: Vec<String>,
 }
 
 fn sql_argument(sql: &str) -> Result<String, String> {
+    if matches!(sql, "--channel" | "--team") {
+        return Err("put one store flag before the SQL".to_owned());
+    }
     // Keep option-like arguments as usage errors (including SDK conformance's
     // invalid-option probe). A line comment with a space is unambiguously SQL.
     if sql.starts_with("--") && sql.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic) {
@@ -75,68 +87,89 @@ fn failure(code: &'static str, detail: &str) -> ExecError {
 }
 
 pub struct TursoSqlProvider;
-pub struct Exec;
 impl Provider for TursoSqlProvider {
     const ID: &'static str = "turso";
     const COMMAND_WORDS: &'static [&'static str] = &["turso"];
     const DESCRIPTION: &'static str = "SQLite-compatible SQL over broker-owned durable files";
     type Args = Args;
-    type Capabilities = (Exec,);
+    type Capabilities = (Exec, ChannelExec, TeamExec);
     fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         let piped = args.statements.len() == 1 && args.statements[0] == "-";
         if piped && !stdin_piped {
             return Err(Usage::new("turso -: nothing was piped in"));
         }
-        Ok(Proposal::to::<Exec>(ExecInput {
+        let input = ExecInput {
             statements: if piped { vec![] } else { args.statements },
             stdin_statement: piped,
-        }))
-    }
-}
-impl Capability for Exec {
-    type Provider = TursoSqlProvider;
-    const NAME: &'static str = "exec";
-    const DESCRIPTION: &'static str = "Executes SQL statements against the namespace database";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
-    type Input = ExecInput;
-    type Needs = Storage<DurableFiles>;
-    type Error = ExecError;
-    fn run(
-        mut input: ExecInput,
-        storage: Storage<DurableFiles>,
-        out: &mut Stdout,
-    ) -> Result<(), ExecError> {
-        if input.stdin_statement {
-            if !input.statements.is_empty() {
-                return Err(failure(
-                    "invalid-input",
-                    "stdin marker cannot carry statements",
-                ));
-            }
-            let mut statement = String::new();
-            provider::stdin()
-                .ok_or_else(|| failure("usage", "turso -: nothing was piped in"))?
-                .take(MAX_STDIN_BYTES + 1)
-                .read_to_string(&mut statement)
-                .map_err(|_| failure("invalid-input", "piped SQL must be UTF-8"))?;
-            if statement.len() as u64 > MAX_STDIN_BYTES {
-                return Err(failure("invalid-input", "piped SQL exceeds limit"));
-            }
-            if statement.trim().is_empty() {
-                return Err(failure("usage", "turso -: nothing was piped in"));
-            }
-            input.statements.push(statement);
-        }
-        exec(input, storage, out)
+        };
+        Ok(if args.channel {
+            Proposal::to::<ChannelExec>(input)
+        } else if args.team {
+            Proposal::to::<TeamExec>(input)
+        } else {
+            Proposal::to::<Exec>(input)
+        })
     }
 }
 
+macro_rules! sql_capability {
+    ($ty:ident, $name:literal, $description:literal) => {
+        pub struct $ty;
+        impl Capability for $ty {
+            type Provider = TursoSqlProvider;
+            const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = $description;
+            const EFFECT: EffectKind = EffectKind::LocalWrite;
+            const RISK: RiskLevel = RiskLevel::Medium;
+            type Input = ExecInput;
+            type Needs = Storage<DurableFiles>;
+            type Error = ExecError;
+
+            fn run(
+                input: ExecInput,
+                storage: Storage<DurableFiles>,
+                out: &mut Stdout,
+            ) -> Result<(), ExecError> {
+                exec(input, storage, out)
+            }
+        }
+    };
+}
+
+sql_capability!(
+    Exec,
+    "exec",
+    "Executes SQL statements against the namespace database"
+);
+sql_capability!(ChannelExec, "channel-exec", "Executes SQL on channel notes");
+sql_capability!(TeamExec, "team-exec", "Executes SQL on team notes");
+
 fn exec(
-    input: ExecInput,
+    mut input: ExecInput,
     storage: Storage<DurableFiles>,
     out: &mut Stdout,
 ) -> Result<(), ExecError> {
+    if input.stdin_statement {
+        if !input.statements.is_empty() {
+            return Err(failure(
+                "invalid-input",
+                "stdin marker cannot carry statements",
+            ));
+        }
+        let mut statement = String::new();
+        provider::stdin()
+            .ok_or_else(|| failure("usage", "turso -: nothing was piped in"))?
+            .take(MAX_STDIN_BYTES + 1)
+            .read_to_string(&mut statement)
+            .map_err(|_| failure("invalid-input", "piped SQL must be UTF-8"))?;
+        if statement.len() as u64 > MAX_STDIN_BYTES {
+            return Err(failure("invalid-input", "piped SQL exceeds limit"));
+        }
+        if statement.trim().is_empty() {
+            return Err(failure("usage", "turso -: nothing was piped in"));
+        }
+        input.statements.push(statement);
+    }
     io::trace_reset();
     let statements = statements_of(&input)?;
     io::with_database(
@@ -375,17 +408,18 @@ mod tests {
         );
     }
     #[test]
-    fn manifest_keeps_one_local_write_grant() {
+    fn manifest_keeps_three_local_write_grants() {
         let m = provider::manifest::<TursoSqlProvider>().unwrap();
         assert_eq!(m.id.as_str(), "turso");
         assert_eq!(m.command_words, ["turso"]);
-        assert_eq!(m.capabilities.len(), 1);
-        assert_eq!(m.capabilities[0].id.as_str(), "turso.exec");
-        assert_eq!(m.capabilities[0].effect, EffectKind::LocalWrite);
-        assert_eq!(m.capabilities[0].risk, RiskLevel::Medium);
-        assert_eq!(
-            m.capabilities[0].input_schema["additionalProperties"],
-            false
-        );
+        let ids = ["turso.exec", "turso.channel-exec", "turso.team-exec"];
+        assert_eq!(m.capabilities.len(), ids.len());
+        for (capability, id) in m.capabilities.iter().zip(ids) {
+            assert_eq!(capability.id.as_str(), id);
+            assert_eq!(capability.effect, EffectKind::LocalWrite);
+            assert_eq!(capability.risk, RiskLevel::Medium);
+            assert_eq!(capability.input_schema, m.capabilities[0].input_schema);
+            assert_eq!(capability.input_schema["additionalProperties"], false);
+        }
     }
 }

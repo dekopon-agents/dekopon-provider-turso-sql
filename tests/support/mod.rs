@@ -213,7 +213,9 @@ impl Broker {
                 "slack",
                 "testkit-transport",
                 "c0123abc",
-                "c0123abc:1712345678.000100",
+                // Give each capability its own fixture conversation, hence its own
+                // durable store, without requiring any new host scopes.
+                capability.as_str(),
                 ContinuityPolicy::Relaxed,
                 b"testkit-authority".to_vec(),
             ))
