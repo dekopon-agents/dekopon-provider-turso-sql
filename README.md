@@ -9,9 +9,14 @@ fork. It reaches storage, entropy, and both clocks only through
 `dekopon:stdio/streams@0.1.0` for invocation-time stdin and streamed stdout; no WASI,
 JS interop, or C.
 
-| Capability | Effect | Behavior |
+| Command | Capability | Use this store for |
 |---|---|---|
-| `turso.exec` | `local-write` | Executes an ordered array of SQL statements against the namespace database and streams JSON containing each statement's rows and host-call counts to stdout. |
+| `turso` | `turso.exec` | Notes about one person. |
+| `turso --channel` | `turso.channel-exec` | Notes about this channel. |
+| `turso --team` | `turso.team-exec` | Notes about how the team or a shared system works. |
+
+All three are `local-write` capabilities. Each takes an ordered array of SQL statements and
+streams JSON containing each statement's rows and host-call counts to stdout.
 
 ```json
 {"statements":["CREATE TABLE IF NOT EXISTS note(id INTEGER PRIMARY KEY, body TEXT)","INSERT INTO note(body) VALUES('first')","SELECT id, body FROM note"]}
@@ -46,12 +51,14 @@ error, or with `open-transaction` ("BEGIN without COMMIT; rolled back") when eve
 
 ## The `turso` command word
 
-The provider contributes one word to the sandboxed shell. Every argument is one statement, in
-order, and the word rewrites them into a single `turso.exec` proposal authorized on exactly the
-path a direct `cap turso.exec {…}` call takes:
+Choose at most one store flag before the SQL. Each invocation proposes just the corresponding
+capability for broker authorization. Pass one statement per argument or use `-` for one piped
+statement with any of the three stores.
 
 ```console
 turso 'CREATE TABLE note(id INTEGER PRIMARY KEY, body TEXT)' 'SELECT * FROM note'
+turso --channel 'SELECT 1'
+echo 'SELECT 1' | turso --team -
 turso --help          # the usage page, exit 0
 turso                 # the usage page on stderr, exit 2
 echo 'SELECT 1' | turso -
@@ -117,9 +124,13 @@ sandbox with no timezone database should do, but it is a silent divergence from 
 
 ## Using it
 
-The component grants nothing on its own. An operator points `dekopon-brokerd` at it and writes a
-constraint set for `turso.exec` — the namespace it may open, its byte and entropy budgets, and the
-storage quota. See [the broker's configuration reference](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md).
+The component grants nothing on its own. Configure a separate Cedar permit and storage
+constraints (scope, byte and entropy budgets, and quota) for each capability you enable.
+The intended scopes are `instance` for personal notes, `space` for channel notes and `team`
+for team notes. Channel notes require a channel mapped to a space, and team notes require
+a broker that supports team storage. The broker opens the store named by the grant.
+The SQL input carries no scope or identifiers.
+See [the broker's configuration reference](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md).
 
 Drop `turso-sql-provider.wasm` into a provider directory the broker loads:
 
@@ -133,7 +144,7 @@ deployment should carry, so fetch the release asset for the tag you want and sta
 
 ## Building
 
-The provider builds the `turso.exec` component, including its SDK exports and
+The provider builds the `turso` component, including its SDK exports and
 custom entropy registrations. Consumers link the `dekopon-turso-sql-io` package
 (in `io/`) by git revision; it is rlib-only and defines neither component exports
 nor entropy registrations. A wasm cdylib consumer was linked with its own

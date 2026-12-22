@@ -236,7 +236,7 @@ async fn an_unknown_capability_is_refused() {
     let error = broker
         .invoke("turso.nope", exec(&["SELECT 1"]))
         .await
-        .expect_err("only turso.exec is declared");
+        .expect_err("turso.nope is undeclared");
     assert_eq!(error.provider_failure(), None, "{error}");
 }
 
@@ -263,7 +263,14 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
     };
     assert_eq!(status, 0, "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
-    assert!(stdout.contains("Usage: turso <STATEMENT>..."), "{stdout}");
+    for line in [
+        "Usage: turso [OPTIONS] <STATEMENT>...",
+        "about one person",
+        "--channel  Use notes about this channel",
+        "--team     Use notes about how the team or a shared system works",
+    ] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
 
     let empty = broker
         .run_command("turso", &[], false)
@@ -359,6 +366,99 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn store_flags_require_sql_and_must_come_first_and_alone() {
+    let broker = broker().await;
+    for (flag, other) in [("--channel", "--team"), ("--team", "--channel")] {
+        for args in [
+            vec![flag],
+            vec![flag, other, "SELECT 1"],
+            vec![flag, flag, "SELECT 1"],
+            vec!["SELECT 1", flag],
+        ] {
+            let argv = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let outcome = broker.run_command("turso", &argv, false).await.unwrap();
+            let CommandRunOutcome::Rendered { status, stderr, .. } = outcome else {
+                panic!("{args:?} should be a usage error: {outcome:?}");
+            };
+            assert_eq!(status, 2, "{args:?}: {stderr}");
+            assert!(stderr.contains("Usage: turso"), "{args:?}: {stderr}");
+        }
+        let missing_pipe = broker
+            .run_command("turso", &[flag.into(), "-".into()], false)
+            .await
+            .unwrap();
+        let CommandRunOutcome::Failed { error } = missing_pipe else {
+            panic!("{flag} without a pipe: {missing_pipe:?}");
+        };
+        assert_eq!(error.code, "usage");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() {
+    let broker = broker().await;
+    let stores = [
+        (None, "turso.exec", "personal"),
+        (Some("--channel"), "turso.channel-exec", "channel"),
+        (Some("--team"), "turso.team-exec", "team"),
+    ];
+    for (flag, expected, body) in stores {
+        let create = "CREATE TABLE note(body TEXT)";
+        let insert = format!("INSERT INTO note VALUES('{body}')");
+        run_sql(&broker, flag, expected, &[create, &insert], None).await;
+    }
+
+    let select = "SELECT body FROM note";
+    for (flag, expected, body) in stores {
+        for output in [
+            run_sql(&broker, flag, expected, &[select], None).await,
+            run_sql(&broker, flag, expected, &["-"], Some(select.as_bytes())).await,
+        ] {
+            assert_eq!(
+                output["results"],
+                json!([{"sql": select, "rows": [[body]]}]),
+                "{expected}"
+            );
+            assert!(host_calls(&output) > 0);
+        }
+    }
+}
+
+async fn run_sql(
+    broker: &support::Broker,
+    flag: Option<&str>,
+    expected: &str,
+    statements: &[&str],
+    stdin: Option<&[u8]>,
+) -> Value {
+    let argv: Vec<_> = flag
+        .into_iter()
+        .chain(statements.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let proposal = broker
+        .run_command("turso", &argv, stdin.is_some())
+        .await
+        .unwrap();
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = proposal
+    else {
+        panic!("{argv:?}: {proposal:?}");
+    };
+    assert_eq!(capability.as_str(), expected);
+    if stdin.is_some() {
+        assert_eq!(input, json!({"statements": [], "stdin_statement": true}));
+    } else {
+        assert_eq!(input, exec(statements));
+    }
+    broker
+        .invoke_with_stdin(capability.as_str(), input, stdin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn component_registry_is_compiled_once_per_test_binary() {
     let _broker = broker().await;
     assert_eq!(support::registry_loads(), 1);
@@ -369,11 +469,19 @@ fn actual_component_conforms_to_typed_storage_contract() {
     conformance::<TursoSqlProvider>(support::component())
         .expect("typed manifest, help and imports agree with the real component");
     let manifest = provider::manifest::<TursoSqlProvider>().expect("typed manifest");
-    assert_eq!(manifest.capabilities.len(), 1);
-    assert_eq!(manifest.capabilities[0].id.as_str(), "turso.exec");
     assert_eq!(
-        manifest.capabilities[0].effect,
-        dekopon_provider_sdk::EffectKind::LocalWrite
+        manifest
+            .capabilities
+            .iter()
+            .map(|cap| cap.id.as_str())
+            .collect::<Vec<_>>(),
+        ["turso.exec", "turso.channel-exec", "turso.team-exec"]
+    );
+    assert!(
+        manifest
+            .capabilities
+            .iter()
+            .all(|cap| cap.effect == dekopon_provider_sdk::EffectKind::LocalWrite)
     );
 }
 
