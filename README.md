@@ -173,6 +173,13 @@ graph. Use `dekopon_turso_sql_io::with_database` to install authorized storage,
 open `main.db` with the provider's PRAGMAs, and checkpoint its WAL even when
 SQL/output fails.
 
+A capability that only looks things up can ask for read-only storage and use
+`dekopon_turso_sql_io::with_database_read_only`. It takes the same handle and
+closure, never writes, and reads rows a cut-off writer left in the WAL without
+touching the log. It returns `Ok(None)` when no database was ever created. A
+write fails with the engine's `LimboError::ReadOnly`, which `read_only_message`
+words as "the database is open for reading only".
+
 Requires the pinned toolchain and `wasm-tools`, because component encoding is not stable across
 versions and the build is meant to be reproducible:
 
@@ -232,12 +239,13 @@ import is `dekopon:storage/durable-files@0.1.0`.
 
 ## Testing
 
-Two suites, split because one of them needs an artifact the other one builds.
+Three suites, split by the component each one needs.
 
 ```console
 cargo test --lib              # unit tests; no component required
 ../provider-workflows/build.sh
 DEKOPON_PROVIDER_COMPONENT=$PWD/turso-sql-provider.wasm cargo test --test integration
+cargo test --test read_only   # builds tests/component itself; needs wasm-tools
 cargo bench                   # timings; not run in CI
 ```
 
@@ -252,6 +260,10 @@ Everything else is covered by running the real component against a real storage 
 but the host below that is the deployment's, at the deployment's `StorageLimits`. So the zero-fill
 and entropy-chunking paths are exercised under the same 256 KiB and 256-byte ceilings that make
 them fragile, rather than against a mock that would have to restate them.
+
+`tests/read_only.rs` covers `with_database_read_only`, which no shipped capability uses. Its
+test-only component in `tests/component` writes a database, or is cut off before the checkpoint,
+and then reads it under a `ReadOnly` storage grant.
 
 The load-bearing one is `the_write_ahead_log_is_truncated_before_each_invocation_ends`. It writes
 twenty times and then reads, which an un-truncated log cannot survive. If you are changing `exec`,

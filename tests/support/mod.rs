@@ -1,5 +1,7 @@
 //! Storage-authorized real broker fixture. One compiled registry per test binary;
 //! distinct subject namespaces keep tests isolated while each test's invocations persist.
+#![allow(dead_code, reason = "each suite uses its own part of the fixture")]
+
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
     CommandRunOutcome, Streams, asset::AssetInputs,
@@ -11,9 +13,12 @@ use dekopon_capability::{
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject, TraceId,
 };
-use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{
+    ContinuityPolicy, StorageEvidence, StorageGrantRequest, StorageHost, StorageLimits,
+};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -91,6 +96,11 @@ fn host(e: impl std::fmt::Display) -> TestError {
 }
 
 pub async fn broker() -> Broker {
+    broker_for(component).await
+}
+
+/// One component per test binary: the first caller's is the one that is loaded.
+pub async fn broker_for(component: fn() -> PathBuf) -> Broker {
     let serial = SERIAL
         .get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
@@ -113,7 +123,7 @@ pub async fn broker() -> Broker {
                     Some(storage.clone()),
                 )
                 .await
-                .expect("checked turso component loads"),
+                .expect("checked component loads"),
             );
             REGISTRY_LOADS.fetch_add(1, Ordering::Relaxed);
             // A test binary has one async initialization. All test tasks use this cached registry.
@@ -154,7 +164,27 @@ fn data_bytes(root: &Path) -> u64 {
     visit(&root.join("namespaces"), &mut total);
     total
 }
+/// Every stored database file by path, to show that a call left each byte as it was. The host's
+/// own lock and identity files beside them are left out.
+pub type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+fn read_files(path: &Path, files: &mut Files) {
+    for entry in std::fs::read_dir(path).expect("storage directory reads") {
+        let path = entry.expect("storage entry").path();
+        if path.is_dir() {
+            read_files(&path, files);
+        } else if path.parent().is_some_and(|dir| dir.ends_with("data")) {
+            let bytes = std::fs::read(&path).expect("stored file reads");
+            files.insert(path, bytes);
+        }
+    }
+}
 impl Broker {
+    pub fn stored_files(&self) -> Files {
+        let mut files = Files::new();
+        read_files(&self.shared.root.join("namespaces"), &mut files);
+        files
+    }
     pub fn storage_bytes_added(&self) -> u64 {
         data_bytes(&self.shared.root).saturating_sub(self.bytes_before)
     }
@@ -179,7 +209,7 @@ impl Broker {
         input: Value,
         stdin: Option<&[u8]>,
     ) -> Result<Value, TestError> {
-        self.invoke_inner(capability, input, stdin, None)
+        self.invoke_inner(capability, input, stdin, None, StorageAccess::ReadWrite)
             .await
             .map(|(output, _)| output)
     }
@@ -189,7 +219,18 @@ impl Broker {
         capability: &str,
         input: Value,
     ) -> Result<(Value, u64), TestError> {
-        self.invoke_inner(capability, input, None, None).await
+        self.invoke_inner(capability, input, None, None, StorageAccess::ReadWrite)
+            .await
+            .map(|(output, evidence)| (output, evidence.operations))
+    }
+    /// Invokes under a read-only storage grant, with the host's own account of the call.
+    pub async fn invoke_read_only(
+        &self,
+        capability: &str,
+        input: Value,
+    ) -> Result<(Value, StorageEvidence), TestError> {
+        self.invoke_inner(capability, input, None, None, StorageAccess::ReadOnly)
+            .await
     }
     /// Storage-backed equivalent of the SDK testkit's `close_stdout_after`: use
     /// its bounded reader/early-drop strategy but keep the explicit storage grant.
@@ -199,9 +240,15 @@ impl Broker {
         input: Value,
         bytes: usize,
     ) -> Result<Value, TestError> {
-        self.invoke_inner(capability, input, None, Some(bytes))
-            .await
-            .map(|(output, _)| output)
+        self.invoke_inner(
+            capability,
+            input,
+            None,
+            Some(bytes),
+            StorageAccess::ReadWrite,
+        )
+        .await
+        .map(|(output, _)| output)
     }
     async fn invoke_inner(
         &self,
@@ -209,7 +256,8 @@ impl Broker {
         input: Value,
         stdin: Option<&[u8]>,
         close_after: Option<usize>,
-    ) -> Result<(Value, u64), TestError> {
+        access: StorageAccess,
+    ) -> Result<(Value, StorageEvidence), TestError> {
         let capability: CapabilityId = capability.parse().map_err(host)?;
         let invocation: InvocationId = format!(
             "turso-test-{}",
@@ -217,7 +265,16 @@ impl Broker {
         )
         .parse()
         .map_err(host)?;
-        let provider: ProviderId = "turso".parse().map_err(host)?;
+        let (provider, _) = capability.as_str().split_once('.').expect("qualified id");
+        // Each shipped capability gets its own fixture conversation, hence its own durable
+        // store, without requiring any new host scopes. The test component's share one.
+        let conversation = if provider == "turso" {
+            capability.as_str()
+        } else {
+            provider
+        }
+        .to_owned();
+        let provider: ProviderId = provider.parse().map_err(host)?;
         let agent: AgentId = "testkit-agent".parse().map_err(host)?;
         let grant = self
             .shared
@@ -227,16 +284,14 @@ impl Broker {
                 capability.clone(),
                 provider.clone(),
                 StorageInterface::DurableFiles,
-                StorageAccess::ReadWrite,
+                access,
                 StorageScope::PrivateConversation,
                 agent.clone(),
                 self.subject.clone(),
                 "slack",
                 "testkit-transport",
                 "c0123abc",
-                // Give each capability its own fixture conversation, hence its own
-                // durable store, without requiring any new host scopes.
-                capability.as_str(),
+                conversation,
                 ContinuityPolicy::Relaxed,
                 b"testkit-authority".to_vec(),
             ))
@@ -261,7 +316,7 @@ impl Broker {
                     http: None,
                     storage: Some(StorageConstraints {
                         interface: StorageInterface::DurableFiles,
-                        access: StorageAccess::ReadWrite,
+                        access,
                         scope: StorageScope::PrivateConversation,
                         retention: Default::default(),
                         namespace: None,
@@ -326,7 +381,7 @@ impl Broker {
                     .storage
                     .ok_or_else(|| host("no storage evidence for a storage call"))?;
                 let output = serde_json::from_slice(&bytes).map_err(host)?;
-                Ok((output, evidence.operations))
+                Ok((output, evidence))
             }
             Err(failure) => Err(TestError::Invocation {
                 failure: Box::new(failure),
