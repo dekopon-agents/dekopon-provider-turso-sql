@@ -1,10 +1,5 @@
 # Changelog
 
-## [0.9.0] - 2026-12-25
-
-- feat: name the columns, drop storage counters, and keep output whole on errors (#30)
-- feat: open a database for reading only in dekopon-turso-sql-io (#31)
-
 ## [0.8.0] - 2026-12-22
 
 ### Added
