@@ -42,8 +42,8 @@ fn seeded(rows: usize) -> Broker {
     let broker = broker();
     let mut statements = vec!["CREATE TABLE note(id INTEGER PRIMARY KEY, body TEXT)".to_owned()];
     if rows > 0 {
-        // One transaction: seeding is setup, and per-statement commits would exhaust the
-        // invocation write budget long before a thousand rows landed.
+        // One transaction: seeding is setup, and per-statement commits would fill the log to the
+        // host's file limit long before a thousand rows landed.
         statements.push("BEGIN".to_owned());
         statements.extend(inserts(rows));
         statements.push("COMMIT".to_owned());
@@ -79,8 +79,8 @@ fn exec_floor(bencher: divan::Bencher) {
 /// in is the same size every time.
 ///
 /// It stops at 200 because these are implicit transactions: each statement commits on its own, and
-/// a commit writes a whole 64 KiB page, so about 256 of them exhaust `max_write_bytes_per_invocation`
-/// whatever they contain. `insert_rows_in_one_transaction` below is the same work without that.
+/// a commit appends a whole 64 KiB page to the log, so about 256 of them reach the host's 16 MiB file
+/// limit whatever they contain. `insert_rows_in_one_transaction` below is the same work without that.
 #[divan::bench(args = [1, 100, 200], sample_count = 10, sample_size = 1)]
 fn insert_rows(bencher: divan::Bencher, rows: usize) {
     bencher

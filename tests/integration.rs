@@ -222,8 +222,8 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() {
 /// The regression test this suite exists for.
 ///
 /// Turso never checkpoints on its own. Without the `PRAGMA wal_checkpoint(TRUNCATE)` that ends
-/// `exec`, the write-ahead log grows across invocations, and once it passes the host's
-/// `max_read_bytes_per_call` every later invocation — including this pure `SELECT` — fails with a
+/// `exec`, the write-ahead log grows across invocations, and once it passes the 256 KiB the host
+/// allows in one read, every later invocation — including this pure `SELECT` — fails with a
 /// terminal quota error and the namespace is permanently unreadable.
 ///
 /// The page size is 64 KiB, so four un-truncated frames already exceed the 256 KiB ceiling. The
@@ -635,9 +635,7 @@ fn actual_component_conforms_to_typed_storage_contract() {
 /// The cheap regression gate that runs on every CI run, in place of the benchmarks.
 ///
 /// Host calls cross the component boundary, so this is the per-row cost that matters. Note it is
-/// *not* what bounds a batch: measured against 64 KiB page writes, `max_write_bytes_per_invocation`
-/// trips first, at around a thousand single-row inserts, while the host-call count is still under
-/// a seventh of its own 4096 ceiling.
+/// *not* what bounds a batch: the host does not limit calls, and the log's size trips first.
 ///
 /// The bounds are loose on purpose. They exist to catch a change that makes the engine flush per
 /// row — the difference between two calls and twenty — not to pin a number that will drift.
@@ -665,10 +663,6 @@ async fn host_calls_stay_near_two_per_inserted_row() {
         per_row < 4.0,
         "{per_row:.2} host calls per row; a flush per row would look like this"
     );
-    assert!(
-        many < 4096,
-        "{many} host calls is within reach of the host's 4096 per-invocation ceiling"
-    );
 }
 
 /// Inserts the rows and returns the storage calls the host counted.
@@ -684,26 +678,16 @@ async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
         .1
 }
 
-/// What happens at the write ceiling, and what the namespace looks like afterwards.
+/// What happens when a batch outgrows the log, and what the store looks like afterwards.
 ///
-/// A thousand single-row inserts in one invocation amplify to roughly 16 MiB of 64 KiB page
-/// writes and trip `max_write_bytes_per_invocation`. That is the real bound on a batch — the host
-/// call count is still under a seventh of its own ceiling when this fires.
+/// Each single-row insert commits on its own and appends a 64 KiB page to the write-ahead log, so
+/// the log meets the host's 16 MiB file limit at about the 256th and that write is refused.
 ///
-/// **This is destructive, and it did not used to be.** Through `dekopon-storage-host` 0.12 a
-/// failed invocation was rolled back whole, so an oversized batch left a database that still
-/// read. 0.13.0 applies writes per host call and has no invocation rollback, so the frames the
-/// batch managed to commit stay in the write-ahead log — and the log is then larger than
-/// `max_read_bytes_per_call`, which is the terminal condition the closing
-/// `PRAGMA wal_checkpoint(TRUNCATE)` exists to prevent. That checkpoint never runs on a batch
-/// that dies partway, so the namespace is unreadable from the next invocation on and no later
-/// invocation can recover it: reading the log is itself the call that is refused.
-///
-/// Pinned rather than fixed. The provider cannot see the host's remaining write budget, and the
-/// committed frames are real data that a guest-side recovery would have to throw away. Keep bulk
-/// loads inside one `BEGIN`/`COMMIT`, as the test below this one does.
+/// The host has no invocation rollback, so the inserts before it are kept. It hands the refusal to
+/// the engine and lets the call run on, so the closing `PRAGMA wal_checkpoint(TRUNCATE)` still
+/// empties the log and the store stays readable. The call itself fails for quota.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_oversized_batch_is_refused_and_leaves_the_namespace_unreadable() {
+async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
     let broker = broker().await;
 
     broker
@@ -724,7 +708,7 @@ async fn an_oversized_batch_is_refused_and_leaves_the_namespace_unreadable() {
     let error = broker
         .invoke("turso.exec", exec(&borrowed))
         .await
-        .expect_err("a thousand inserts exceed the invocation write budget");
+        .expect_err("a thousand commits fill the log to the file limit");
 
     // A host-imposed quota refusal, not a provider-declared failure.
     assert_eq!(error.provider_failure(), None, "{error}");
@@ -733,30 +717,34 @@ async fn an_oversized_batch_is_refused_and_leaves_the_namespace_unreadable() {
         "expected a quota refusal, got {error}"
     );
 
-    // What the batch did commit before the refusal is still on disk — there is no rollback — and
-    // it is an order of magnitude more than the one surviving row needs.
-    let bytes = broker.storage_bytes_added();
-    assert!(bytes > 8 * 1024 * 1024, "only {bytes} durable bytes remain");
+    // Stdout is still a whole object, holding the statements that committed.
+    let output: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
+    let committed = output["results"].as_array().expect("results").len();
+    assert!((1..1000).contains(&committed), "{committed} committed");
 
-    // And that is what makes the namespace terminal: the log now exceeds
-    // `max_read_bytes_per_call`, so a plain read is refused for quota rather than answered, by
-    // the host and not by the provider.
-    let error = broker
-        .invoke("turso.exec", exec(&["SELECT body FROM note"]))
+    // The log was emptied, or this many pages would be far past what one read may return.
+    let bytes = broker.storage_bytes_added();
+    assert!(bytes < 1024 * 1024, "{bytes} durable bytes remain");
+
+    let output = broker
+        .invoke(
+            "turso.exec",
+            exec(&[
+                "SELECT count(*), min(id) FROM note",
+                "SELECT body FROM note WHERE id = 1",
+            ]),
+        )
         .await
-        .expect_err("an un-checkpointed log this size cannot be read back");
-    assert_eq!(error.provider_failure(), None, "{error}");
-    assert!(
-        error.to_string().contains("quota"),
-        "expected a quota refusal, got {error}"
-    );
+        .expect("the store still reads");
+    assert_eq!(rows(&output, 0)[0], json!([committed + 1, 1]), "{output}");
+    assert_eq!(rows(&output, 1)[0], json!(["survivor"]), "{output}");
 }
 
 /// The workaround for the ceiling above, and the reason it is a ceiling on *statements*.
 ///
-/// Each statement outside an explicit transaction commits on its own, and a commit writes a whole
-/// 64 KiB page — so the cost is per statement, not per row, and roughly 256 of them exhaust the
-/// 16 MiB invocation write budget whatever they contain. Inside one `BEGIN`/`COMMIT` they share
+/// Each statement outside an explicit transaction commits on its own, and a commit appends a whole
+/// 64 KiB page to the log — so the cost is per statement, not per row, and roughly 256 of them
+/// reach the 16 MiB file limit whatever they contain. Inside one `BEGIN`/`COMMIT` they share
 /// pages, and the same thousand rows fit comfortably.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot() {
@@ -774,7 +762,7 @@ async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot(
     broker
         .invoke("turso.exec", exec(&borrowed))
         .await
-        .expect("a thousand rows in one transaction fit the write budget");
+        .expect("a thousand rows in one transaction fit the log");
 
     let output = broker
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
