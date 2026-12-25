@@ -55,24 +55,34 @@ pub struct Broker {
 #[derive(Debug)]
 pub enum TestError {
     Host(String),
-    Invocation(Box<BrokerInvocationFailure>),
+    Invocation {
+        failure: Box<BrokerInvocationFailure>,
+        /// What the call had already printed when it failed.
+        stdout: Vec<u8>,
+    },
 }
 impl std::fmt::Display for TestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Host(msg) => f.write_str(msg),
-            Self::Invocation(e) => write!(f, "{e}"),
+            Self::Invocation { failure, .. } => write!(f, "{failure}"),
         }
     }
 }
 impl TestError {
     pub fn provider_failure(&self) -> Option<(u8, &str)> {
-        let Self::Invocation(e) = self else {
+        let Self::Invocation { failure, .. } = self else {
             return None;
         };
-        match e.error.as_ref() {
+        match failure.error.as_ref() {
             BrokerHostError::ProviderFailure { status, stderr, .. } => Some((*status, stderr)),
             _ => None,
+        }
+    }
+    pub fn stdout(&self) -> &[u8] {
+        match self {
+            Self::Host(_) => &[],
+            Self::Invocation { stdout, .. } => stdout,
         }
     }
 }
@@ -169,7 +179,17 @@ impl Broker {
         input: Value,
         stdin: Option<&[u8]>,
     ) -> Result<Value, TestError> {
-        self.invoke_inner(capability, input, stdin, None).await
+        self.invoke_inner(capability, input, stdin, None)
+            .await
+            .map(|(output, _)| output)
+    }
+    /// Also returns how many storage calls the host counted for the invocation.
+    pub async fn invoke_counting_host_calls(
+        &self,
+        capability: &str,
+        input: Value,
+    ) -> Result<(Value, u64), TestError> {
+        self.invoke_inner(capability, input, None, None).await
     }
     /// Storage-backed equivalent of the SDK testkit's `close_stdout_after`: use
     /// its bounded reader/early-drop strategy but keep the explicit storage grant.
@@ -181,6 +201,7 @@ impl Broker {
     ) -> Result<Value, TestError> {
         self.invoke_inner(capability, input, None, Some(bytes))
             .await
+            .map(|(output, _)| output)
     }
     async fn invoke_inner(
         &self,
@@ -188,7 +209,7 @@ impl Broker {
         input: Value,
         stdin: Option<&[u8]>,
         close_after: Option<usize>,
-    ) -> Result<Value, TestError> {
+    ) -> Result<(Value, u64), TestError> {
         let capability: CapabilityId = capability.parse().map_err(host)?;
         let invocation: InvocationId = format!(
             "turso-test-{}",
@@ -299,7 +320,18 @@ impl Broker {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(host("stdout capture exceeded bound"));
         }
-        result.map_err(|e| TestError::Invocation(Box::new(e)))?;
-        serde_json::from_slice(&bytes).map_err(host)
+        match result {
+            Ok(output) => {
+                let evidence = output
+                    .storage
+                    .ok_or_else(|| host("no storage evidence for a storage call"))?;
+                let output = serde_json::from_slice(&bytes).map_err(host)?;
+                Ok((output, evidence.operations))
+            }
+            Err(failure) => Err(TestError::Invocation {
+                failure: Box::new(failure),
+                stdout: bytes,
+            }),
+        }
     }
 }

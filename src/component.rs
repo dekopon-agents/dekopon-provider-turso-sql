@@ -6,7 +6,9 @@ use dekopon_provider_sdk::provider::{
     self, Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
 };
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
-use io::turso_core::{Connection, Dialect, IO, SqliteDialect, StepResult, Value as SqlValue};
+use io::turso_core::{
+    Connection, Dialect, IO, SqliteDialect, Statement, StepResult, Value as SqlValue,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +29,7 @@ const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 
 Each conversation starts without what earlier ones taught you. These notes are how the next one can know it.
 
+  turso 'SELECT name, sql FROM sqlite_master'
   turso --team "SELECT key, value, updated FROM agent_fact WHERE key || value LIKE '%staging%'"
   turso --team "INSERT OR REPLACE INTO agent_fact(key, value, source, updated) VALUES ('staging', 'Rebuilt every Monday; data from before is gone', 'saw it empty', CURRENT_TIMESTAMP)"
   turso --team "DELETE FROM agent_fact WHERE key = 'staging'"
@@ -180,46 +183,31 @@ fn exec(
         }
         input.statements.push(statement);
     }
-    io::trace_reset();
     let statements = statements_of(&input)?;
     io::with_database(
         storage,
         |code, detail| failure(code, &detail),
         |connection, engine| {
             write(out, b"{\"results\":[")?;
-            for (index, sql) in statements.iter().enumerate() {
-                if index != 0 {
-                    write(out, b",")?;
-                }
-                run(connection, engine, sql, Some(out))?;
-            }
-            Ok(())
+            let ran = statements.iter().enumerate().try_for_each(|(index, sql)| {
+                run(connection, engine, index, sql, out).map_err(|error| ExecError {
+                    message: format!("statement {}: {}", index + 1, error.message),
+                    ..error
+                })
+            });
+            // Closed on an error too, so what finished before it still parses.
+            let closed = write(out, b"]}");
+            ran.and(closed)
         },
-    )?;
-    let trace = io::trace_snapshot();
-    write(out, b"],\"storage\":")?;
-    serde_json::to_writer(
-        &mut *out,
-        &json!({
-                "opened": trace.opens,
-                "hostCalls": {
-                    "open": trace.open_calls, "readAt": trace.read_at,
-                    "writeAt": trace.write_at, "sync": trace.sync,
-                    "truncate": trace.truncate, "size": trace.size,
-                    "remove": trace.remove, "stat": trace.stat,
-                    "randomBytes": trace.random, "monotonicTimeNs": trace.monotonic,
-                    "wallTimeMs": trace.wall,
-                },
-                "readBytes": trace.read_bytes, "writeBytes": trace.write_bytes,
-                "shortReads": trace.short_reads, "zeroFilledBytes": trace.zero_filled_bytes,
-        }),
     )
-    .map_err(|_| failure("output", "cannot write SQL results"))?;
-    write(out, b"}")
 }
 fn write(out: &mut Stdout, bytes: &[u8]) -> Result<(), ExecError> {
     out.write_all(bytes)
-        .map_err(|_| failure("output", "cannot write SQL results"))
+        .map_err(|error| failure("output", &format!("cannot write SQL results: {error}")))
+}
+fn write_json(out: &mut Stdout, value: &impl Serialize) -> Result<(), ExecError> {
+    serde_json::to_writer(out, value)
+        .map_err(|error| failure("output", &format!("cannot write SQL results: {error}")))
 }
 
 fn statements_of(input: &ExecInput) -> Result<Vec<String>, ExecError> {
@@ -250,22 +238,34 @@ fn statements_of(input: &ExecInput) -> Result<Vec<String>, ExecError> {
     Ok(statements)
 }
 
+/// Prints one statement's result. A statement that fails before its first row prints nothing;
+/// one that fails later has its object closed after the rows it already printed.
 fn run(
     connection: &Arc<Connection>,
     engine: &Arc<dyn IO>,
+    index: usize,
     sql: &str,
-    mut out: Option<&mut Stdout>,
+    out: &mut Stdout,
 ) -> Result<(), ExecError> {
     let mut statement = connection
         .prepare(sql)
         .map_err(|error| failure("prepare", &error.to_string()))?;
-    if let Some(ref mut out) = out {
-        write(out, b"{\"sql\":")?;
-        serde_json::to_writer(&mut **out, sql)
-            .map_err(|_| failure("output", "cannot write SQL results"))?;
-        write(out, b",\"rows\":[")?;
+    let mut begun = false;
+    let ran = stream(&mut statement, engine, index, sql, &mut begun, out);
+    if begun {
+        write(out, b"]}")?;
     }
-    let mut first = true;
+    ran
+}
+
+fn stream(
+    statement: &mut Statement,
+    engine: &Arc<dyn IO>,
+    index: usize,
+    sql: &str,
+    begun: &mut bool,
+    out: &mut Stdout,
+) -> Result<(), ExecError> {
     loop {
         match statement
             .step()
@@ -275,32 +275,52 @@ fn run(
                 let row = statement
                     .row()
                     .ok_or_else(|| failure("step", "row signalled but absent"))?;
-                if let Some(ref mut out) = out {
-                    if !first {
-                        write(out, b",")?;
-                    }
-                    first = false;
-                    serde_json::to_writer(
-                        &mut **out,
-                        &row.get_values().map(sql_to_json).collect::<Vec<_>>(),
-                    )
-                    .map_err(|_| failure("output", "cannot write SQL results"))?;
+                if *begun {
+                    write(out, b",")?;
+                } else {
+                    begin(statement, index, sql, out)?;
+                    *begun = true;
                 }
+                write_json(out, &row.get_values().map(sql_to_json).collect::<Vec<_>>())?;
             }
             StepResult::IO => engine
                 .step()
                 .map_err(|error| failure("io", &error.to_string()))?,
-            StepResult::Done => break,
-            StepResult::Interrupt => return Err(failure("interrupted", sql)),
-            StepResult::Busy => return Err(failure("busy", sql)),
+            StepResult::Done => {
+                if !*begun {
+                    begin(statement, index, sql, out)?;
+                    *begun = true;
+                }
+                return Ok(());
+            }
+            StepResult::Interrupt => return Err(failure("interrupted", "interrupted")),
+            StepResult::Busy => return Err(failure("busy", "the database is busy")),
             _ => {}
         }
     }
-    if let Some(out) = out {
-        write(out, b"]}")?;
-    }
-    Ok(())
 }
+
+fn begin(
+    statement: &Statement,
+    index: usize,
+    sql: &str,
+    out: &mut Stdout,
+) -> Result<(), ExecError> {
+    if index != 0 {
+        write(out, b",")?;
+    }
+    write(out, b"{\"sql\":")?;
+    write_json(out, &sql)?;
+    let columns: Vec<_> = (0..statement.num_columns())
+        .map(|column| statement.get_column_name(column))
+        .collect();
+    if !columns.is_empty() {
+        write(out, b",\"columns\":")?;
+        write_json(out, &columns)?;
+    }
+    write(out, b",\"rows\":[")
+}
+
 fn sql_to_json(value: &SqlValue) -> Value {
     match value {
         SqlValue::Null => Value::Null,

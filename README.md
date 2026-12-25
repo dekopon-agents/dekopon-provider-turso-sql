@@ -16,11 +16,29 @@ JS interop, or C.
 | `turso --team` | `turso.team-exec` | Notes about how the team or a shared system works. |
 
 All three are `local-write` capabilities. Each takes an ordered array of SQL statements and
-streams JSON containing each statement's rows and host-call counts to stdout.
+streams one JSON object to stdout, holding each statement's column names and rows.
 
 ```json
 {"statements":["CREATE TABLE IF NOT EXISTS note(id INTEGER PRIMARY KEY, body TEXT)","INSERT INTO note(body) VALUES('first')","SELECT id, body FROM note"]}
 ```
+
+```json
+{"results":[{"sql":"CREATE TABLE IF NOT EXISTS note(id INTEGER PRIMARY KEY, body TEXT)","rows":[]},{"sql":"INSERT INTO note(body) VALUES('first')","rows":[]},{"sql":"SELECT id, body FROM note","columns":["id","body"],"rows":[[1,"first"]]}]}
+```
+
+`columns` is left out for a statement that returns none, such as a plain `INSERT`.
+
+When a statement fails, the call stops there. Stdout is still a whole object holding the statements
+that finished, stderr names the one that failed, and the exit code is not 0:
+
+```console
+$ turso 'SELECT 1 AS one' 'selec 1'
+{"results":[{"sql":"SELECT 1 AS one","columns":["one"],"rows":[[1]]}]}
+statement 2: near "selec": syntax error
+```
+
+A `SELECT` that fails partway also shows the rows it had already streamed. A host quota refusal
+stops the component itself, so it can still cut stdout short.
 
 **Wrap bulk writes in a transaction.** A statement sent outside `BEGIN` commits on its own, and a
 commit writes a whole 64 KiB page — so the write budget is spent per *statement*, not per row, and
