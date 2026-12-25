@@ -1,5 +1,5 @@
 //! Storage-authorized real broker fixture. One compiled registry per test binary;
-//! distinct subject namespaces keep tests isolated while each test's invocations persist.
+//! distinct conversations keep tests isolated while each test's invocations persist.
 #![allow(dead_code, reason = "each suite uses its own part of the fixture")]
 
 use dekopon_broker_host::{
@@ -8,14 +8,10 @@ use dekopon_broker_host::{
 };
 use dekopon_capability::{
     ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface,
-    StorageScope, broker::AuthorizationGate,
+    StorageIsolation, StorageScope, broker::AuthorizationGate,
 };
-use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject, TraceId,
-};
-use dekopon_storage_host::{
-    ContinuityPolicy, StorageEvidence, StorageGrantRequest, StorageHost, StorageLimits,
-};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, ProviderId, TraceId};
+use dekopon_storage_host::{StorageEvidence, StorageGrantRequest, StorageHost, StorageLimits};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -51,7 +47,7 @@ pub fn registry_loads() -> u64 {
 
 pub struct Broker {
     shared: &'static Shared,
-    subject: Subject,
+    test: u64,
     invocation: AtomicU64,
     _serial: tokio::sync::OwnedMutexGuard<()>,
     bytes_before: u64,
@@ -135,12 +131,9 @@ pub async fn broker_for(component: fn() -> PathBuf) -> Broker {
             }
         })
         .await;
-    let id = TEST.fetch_add(1, Ordering::Relaxed);
     Broker {
         shared,
-        subject: format!("drn:slack:user:t0123abc:u{id:08x}")
-            .parse()
-            .expect("test subject"),
+        test: TEST.fetch_add(1, Ordering::Relaxed),
         invocation: AtomicU64::new(0),
         _serial: serial,
         bytes_before: data_bytes(&shared.root),
@@ -266,14 +259,14 @@ impl Broker {
         .parse()
         .map_err(host)?;
         let (provider, _) = capability.as_str().split_once('.').expect("qualified id");
-        // Each shipped capability gets its own fixture conversation, hence its own durable
-        // store, without requiring any new host scopes. The test component's share one.
-        let conversation = if provider == "turso" {
+        // Each test, and within it each shipped capability, gets its own fixture conversation,
+        // hence its own durable store. The test component's capabilities share one.
+        let store = if provider == "turso" {
             capability.as_str()
         } else {
             provider
-        }
-        .to_owned();
+        };
+        let conversation = format!("{store}-{}", self.test);
         let provider: ProviderId = provider.parse().map_err(host)?;
         let agent: AgentId = "testkit-agent".parse().map_err(host)?;
         let grant = self
@@ -285,15 +278,12 @@ impl Broker {
                 provider.clone(),
                 StorageInterface::DurableFiles,
                 access,
-                StorageScope::PrivateConversation,
+                StorageScope::SharedConversation,
                 agent.clone(),
-                self.subject.clone(),
                 "slack",
                 "testkit-transport",
                 "c0123abc",
                 conversation,
-                ContinuityPolicy::Relaxed,
-                b"testkit-authority".to_vec(),
             ))
             .map_err(host)?;
         let proposed = ProposedInvocation::new(
@@ -307,9 +297,6 @@ impl Broker {
             .authorize(
                 proposed,
                 provider,
-                "testkit-decision".into(),
-                "testkit-broker".parse::<PrincipalId>().map_err(host)?,
-                "7cc998dc813b1bd381621a5597e425437409862c7a8a426eac66c4bb66670e6a".into(),
                 ExecutionConstraints {
                     asset: None,
                     timeout_ms: BrokerHostLimits::default().max_timeout.as_millis() as u64,
@@ -317,9 +304,10 @@ impl Broker {
                     storage: Some(StorageConstraints {
                         interface: StorageInterface::DurableFiles,
                         access,
-                        scope: StorageScope::PrivateConversation,
+                        scope: StorageScope::SharedConversation,
                         retention: Default::default(),
                         namespace: None,
+                        isolation: StorageIsolation::Shared,
                     }),
                     secret_use: None,
                 },

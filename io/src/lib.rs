@@ -1,5 +1,5 @@
 //! `turso_core::IO` and `turso_core::File` implemented over
-//! `dekopon:storage/durable-files@0.1.0`.
+//! `dekopon:storage/durable-files`.
 //!
 //! The engine reaches nothing else. Storage, entropy, and both clocks all
 //! arrive through this module's host imports, which is what keeps the
@@ -11,9 +11,9 @@
 //!   and the contract explicitly delegates the zero-fill to the adapter. Turso
 //!   treats any short read as a hard `CompletionError::ShortRead`.
 //! * Entropy is chunked. The host caps a single `random-bytes` call at
-//!   `max_entropy_bytes_per_call` (256 bytes) and rejects anything larger
-//!   outright, so an unchunked request returns an error rather than a short
-//!   buffer — which would otherwise leave a caller's buffer silently unfilled.
+//!   256 bytes and rejects anything larger outright, so an unchunked request
+//!   returns an error rather than a short buffer — which would otherwise leave
+//!   a caller's buffer silently unfilled.
 //!
 //! This crate defines the `__dekopon_monotonic_time_ns` and `__dekopon_wall_time_ms` clock seams
 //! the patched Turso engine declares; an embedder must not define them again.
