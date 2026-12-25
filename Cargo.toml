@@ -1,5 +1,5 @@
 [workspace]
-members = ["io"]
+members = ["io", "tests/component"]
 
 [package]
 name = "dekopon-turso-sql-provider"

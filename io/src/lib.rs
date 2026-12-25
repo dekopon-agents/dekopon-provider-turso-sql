@@ -50,7 +50,7 @@ fn storage<T>(call: impl FnOnce(&Storage<DurableFiles>) -> T) -> T {
 use turso_core::io::FileSyncType;
 use turso_core::{
     Buffer, Clock, Completion, CompletionError, Connection, Database, File, IO, LimboError,
-    MonotonicInstant, OpenFlags, Result, SqliteDialect, StepResult, WallClockInstant,
+    MonotonicInstant, OpenFlags, OpenOptions, Result, SqliteDialect, StepResult, WallClockInstant,
 };
 
 /// The fixed namespace database shared by all callers of this adapter.
@@ -60,6 +60,7 @@ pub const PAGE_SIZE: u32 = 65_536;
 /// The per-connection page cache size.
 pub const CACHE_PAGES: u32 = 256;
 
+/// Opens `main.db` for writing, creating it if it is absent, and checkpoints it before returning.
 pub fn with_database<T, E>(
     storage: Storage<DurableFiles>,
     error: impl Fn(&'static str, String) -> E,
@@ -109,6 +110,55 @@ pub fn with_database<T, E>(
         }
         Ok(value)
     })
+}
+
+/// Opens `main.db` for reading only, which is all a read-only storage grant allows.
+///
+/// Returns `Ok(None)` without calling `run` when the database was never created. One that was
+/// opened for writing and never written is there, with no tables. Rows a cut-off writer left in
+/// the write-ahead log are read, and the log is left for the next writer to checkpoint.
+///
+/// The engine refuses a write inside `run` with [`LimboError::ReadOnly`]; [`read_only_message`]
+/// words it for a caller. It does not refuse `PRAGMA wal_checkpoint`: under a read-only grant the
+/// storage host does, and that ends the whole call.
+pub fn with_database_read_only<T, E>(
+    storage: Storage<DurableFiles>,
+    error: impl Fn(&'static str, String) -> E,
+    run: impl FnOnce(&Arc<Connection>, &Arc<dyn IO>) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    with_storage(storage, || {
+        let engine: Arc<dyn IO> = Arc::new(DekoponIo::new());
+        let options = OpenOptions::new(Arc::new(SqliteDialect)).flags(OpenFlags::ReadOnly);
+        let database = match Database::open(Arc::clone(&engine), DATABASE, options) {
+            Ok(database) => database,
+            // Only `main.db` can be missing here: the engine reads on without a log.
+            Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                _,
+            ))) => return Ok(None),
+            Err(e) => return Err(error("open", e.to_string())),
+        };
+        let connection = database
+            .connect()
+            .map_err(|e| error("connect", e.to_string()))?;
+        checkpoint_sql(
+            &connection,
+            &engine,
+            &format!("PRAGMA cache_size = {CACHE_PAGES}"),
+        )
+        .map_err(|(stage, detail)| error(stage, detail))?;
+        run(&connection, &engine).map(Some)
+    })
+}
+
+/// The engine's message for `error`, except that a write refused by
+/// [`with_database_read_only`] says so in words that name the database.
+pub fn read_only_message(error: &LimboError) -> String {
+    if matches!(error, LimboError::ReadOnly) {
+        "the database is open for reading only".to_owned()
+    } else {
+        error.to_string()
+    }
 }
 
 fn checkpoint_sql(
