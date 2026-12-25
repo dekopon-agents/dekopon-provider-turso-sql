@@ -47,6 +47,105 @@ async fn creates_a_table_writes_a_row_and_reads_it_back() {
     assert_eq!(rows(&output, 2)[0], json!([1, "first"]));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_returns_values_names_its_columns() {
+    let broker = broker().await;
+
+    let create = "CREATE TABLE round(who TEXT, drink TEXT)";
+    let insert = "INSERT INTO round VALUES('Ben','coffee')";
+    let returning = "INSERT INTO round VALUES('Ana','tea') RETURNING who";
+    let alias = "SELECT drink AS cup, count(*) FROM round WHERE who = 'Ben' GROUP BY drink";
+    let star = "SELECT * FROM round WHERE who = 'nobody'";
+    let update = "UPDATE round SET drink = 'water'";
+    let output = broker
+        .invoke(
+            "turso.exec",
+            exec(&[create, insert, returning, alias, star, update]),
+        )
+        .await
+        .expect("the batch runs");
+
+    // The whole output, so nothing but `results` is printed either.
+    assert_eq!(
+        output,
+        json!({"results": [
+            {"sql": create, "rows": []},
+            {"sql": insert, "rows": []},
+            {"sql": returning, "columns": ["who"], "rows": [["Ana"]]},
+            {"sql": alias, "columns": ["cup", "count(*)"], "rows": [["coffee", 1]]},
+            {"sql": star, "columns": ["who", "drink"], "rows": []},
+            {"sql": update, "rows": []},
+        ]})
+    );
+}
+
+/// An error at any point leaves stdout a whole object holding the statements that finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() {
+    let broker = broker().await;
+    broker
+        .invoke(
+            "turso.exec",
+            exec(&[
+                "CREATE TABLE n(v INTEGER PRIMARY KEY)",
+                "INSERT INTO n VALUES(1)",
+            ]),
+        )
+        .await
+        .expect("the table is created");
+
+    let good = "SELECT v FROM n";
+    let finished = json!({"sql": good, "columns": ["v"], "rows": [[1]]});
+    // `abs` of the smallest integer overflows, here on the second row.
+    let overflows =
+        "SELECT abs(x) AS a FROM (SELECT 1 AS x UNION ALL SELECT -9223372036854775807 - 1)";
+    for (statements, results, stderr) in [
+        // Refused by the parser, first and later in the call.
+        (
+            vec!["selec 1"],
+            json!([]),
+            ["statement 1: ", "near \"selec\": syntax error"],
+        ),
+        (
+            vec![good, "selec 1", good],
+            json!([finished]),
+            ["statement 2: ", "near \"selec\": syntax error"],
+        ),
+        // Refused while running, before any row.
+        (
+            vec![good, "INSERT INTO n VALUES(1)"],
+            json!([finished]),
+            ["statement 2: ", "UNIQUE constraint failed"],
+        ),
+        // Refused while running, after a row was printed.
+        (
+            vec![good, overflows],
+            json!([finished, {"sql": overflows, "columns": ["a"], "rows": [[1]]}]),
+            ["statement 2: ", "overflow"],
+        ),
+        // No one statement's fault, and found after all of them ran.
+        (
+            vec![good, "BEGIN"],
+            json!([finished, {"sql": "BEGIN", "rows": []}]),
+            ["BEGIN without COMMIT", "rolled back"],
+        ),
+    ] {
+        let error = broker
+            .invoke("turso.exec", exec(&statements))
+            .await
+            .expect_err("the call fails");
+        let (status, message) = error.provider_failure().expect("provider failure");
+        assert_eq!(status, 1, "{statements:?}: {message}");
+        assert!(message.starts_with(stderr[0]), "{statements:?}: {message}");
+        assert!(message.contains(stderr[1]), "{statements:?}: {message}");
+        let printed: Value = serde_json::from_slice(error.stdout()).unwrap_or_else(|parse| {
+            let stdout = String::from_utf8_lossy(error.stdout());
+            panic!("{statements:?}: {parse} in {stdout}")
+        });
+        assert_eq!(printed, json!({"results": results}), "{statements:?}");
+    }
+}
+
 /// The durability claim: a commit is the invocation transaction, not the guest's `sync`.
 #[tokio::test(flavor = "multi_thread")]
 async fn separate_invocations_share_one_database() {
@@ -285,6 +384,19 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
         assert!(!lowercase.contains(directive), "{stdout}");
     }
 
+    let first = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("  turso "))
+        .expect("an example");
+    let first = first
+        .strip_prefix('\'')
+        .and_then(|sql| sql.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("the first example needs no store flag: {first}"));
+    assert!(first.starts_with("SELECT "), "{first}");
+    // A new store has no tables, and the example has to answer there too.
+    let output = run_sql(&broker, None, "turso.exec", &[first], None).await;
+    assert!(rows(&output, 0).is_empty(), "{output}");
+
     let examples: Vec<_> = stdout
         .lines()
         .filter_map(|line| {
@@ -451,11 +563,10 @@ async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() {
             run_sql(&broker, flag, expected, &["-"], Some(select.as_bytes())).await,
         ] {
             assert_eq!(
-                output["results"],
-                json!([{"sql": select, "rows": [[body]]}]),
+                output,
+                json!({"results": [{"sql": select, "columns": ["body"], "rows": [[body]]}]}),
                 "{expected}"
             );
-            assert!(host_calls(&output) > 0);
         }
     }
 }
@@ -542,8 +653,8 @@ async fn host_calls_stay_near_two_per_inserted_row() {
         .await
         .expect("schema commits");
 
-    let one = host_calls(&insert_rows(&broker, 1).await);
-    let many = host_calls(&insert_rows(&broker, 200).await);
+    let one = insert_rows(&broker, 1).await;
+    let many = insert_rows(&broker, 200).await;
     let per_row = (many.saturating_sub(one)) as f64 / 199.0;
 
     println!("host calls: floor+1 row = {one}, 200 rows = {many}, marginal = {per_row:.2}/row");
@@ -560,24 +671,17 @@ async fn host_calls_stay_near_two_per_inserted_row() {
     );
 }
 
-async fn insert_rows(broker: &support::Broker, rows: usize) -> Value {
+/// Inserts the rows and returns the storage calls the host counted.
+async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
     let statements: Vec<String> = (0..rows)
         .map(|index| format!("INSERT INTO note(body) VALUES('row-{index}')"))
         .collect();
     let borrowed: Vec<&str> = statements.iter().map(String::as_str).collect();
     broker
-        .invoke("turso.exec", exec(&borrowed))
+        .invoke_counting_host_calls("turso.exec", exec(&borrowed))
         .await
         .unwrap_or_else(|error| panic!("{rows} inserts must succeed: {error}"))
-}
-
-fn host_calls(output: &Value) -> u64 {
-    output["storage"]["hostCalls"]
-        .as_object()
-        .expect("hostCalls object")
-        .values()
-        .map(|value| value.as_u64().unwrap_or_default())
-        .sum()
+        .1
 }
 
 /// What happens at the write ceiling, and what the namespace looks like afterwards.

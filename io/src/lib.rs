@@ -185,8 +185,8 @@ const MAX_ENTROPY_PER_CALL: usize = 256;
 
 // ---------- call trace ----------
 
-/// Per-invocation host-call counters, reported in the capability's response so
-/// an operator can see the exact I/O an engine produced.
+/// Per-invocation host-call counters, so a component that links this adapter can
+/// see the exact I/O an engine produced.
 #[derive(Default, Clone)]
 pub struct Trace {
     pub opens: Vec<String>,

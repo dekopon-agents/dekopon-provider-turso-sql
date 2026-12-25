@@ -10,7 +10,6 @@
 
 use std::sync::OnceLock;
 #[path = "../tests/support/mod.rs"]
-#[allow(dead_code)]
 mod support;
 use serde_json::json;
 use support::Broker;
