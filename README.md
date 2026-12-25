@@ -5,7 +5,7 @@ SQLite-compatible SQL inside a Wasm component, backed by broker-owned durable fi
 The engine is [`turso_core`](https://github.com/tursodatabase/turso) — a pure-Rust SQLite rewrite —
 compiled to `wasm32-unknown-unknown` from the [`dekopon-agents/turso`](https://github.com/dekopon-agents/turso)
 fork. It reaches storage, entropy, and both clocks only through
-`dekopon:storage/durable-files@0.1.1`. The component also imports
+`dekopon:storage/durable-files@0.2.0`. The component also imports
 `dekopon:stdio/streams@0.1.0` for invocation-time stdin and streamed stdout; no WASI,
 JS interop, or C.
 
@@ -37,30 +37,25 @@ $ turso 'SELECT 1 AS one' 'selec 1'
 statement 2: near "selec": syntax error
 ```
 
-A `SELECT` that fails partway also shows the rows it had already streamed. A host quota refusal
-stops the component itself, so it can still cut stdout short.
+A `SELECT` that fails partway also shows the rows it had already streamed. When the host refuses a
+write for quota, stdout is whole in the same way, but the call fails with the host's refusal, which
+does not name the statement.
 
 **Wrap bulk writes in a transaction.** A statement sent outside `BEGIN` commits on its own, and a
-commit writes a whole 64 KiB page — so the write budget is spent per *statement*, not per row, and
-roughly 256 of them exhaust `max_write_bytes_per_invocation` (16 MiB) no matter how little each one
-writes. Two hundred single-row inserts fit; four hundred do not, and the evidence is identical to a
-thousand because the ceiling is reached at the same statement either way. The same thousand rows
-between one `BEGIN` and one `COMMIT` land comfortably, since they share pages:
+commit appends a whole 64 KiB page to the write-ahead log, which is emptied only when the call ends.
+So the cost is per *statement*, not per row: the log reaches the host's file limit (`maxFileBytes`,
+16 MiB by default) at about the 256th commit, however little each one writes, and that statement is
+refused for quota. The same rows between one `BEGIN` and one `COMMIT` share pages, and a thousand of
+them land comfortably:
 
 ```json
 {"statements":["BEGIN","INSERT INTO note(body) VALUES('a')","INSERT INTO note(body) VALUES('b')","COMMIT"]}
 ```
 
-Host calls are not what binds — about two per inserted row over a fixed floor of roughly thirty,
-still under a seventh of the 4096 ceiling when the write budget runs out.
-
-**An invocation that trips the write ceiling takes the namespace with it.** The storage host
-applies writes per host call and has no invocation rollback, so the frames a dying batch already
-committed stay in the write-ahead log, the closing checkpoint never runs, and the log is then
-larger than `max_read_bytes_per_call` — the terminal condition described below. Every later
-invocation, including a pure `SELECT`, is refused for quota, and nothing can recover it: reading
-the log is itself the call that gets refused. Stay inside the budget, and wrap bulk loads in a
-transaction so that the budget is one page rather than one per statement.
+**A refused batch keeps what it had committed.** The storage host applies writes per host call and
+has no invocation rollback, so the statements before the refused one stay, and the closing checkpoint
+still empties the log. The store reads and writes as before. Look at what landed before sending the
+batch again.
 
 A call that ends inside `BEGIN` — a statement failed mid-transaction, or `COMMIT` never came — is
 rolled back before the closing checkpoint, so the statements that committed earlier in the same
@@ -105,28 +100,28 @@ change cannot silently introduce a sidecar this adapter does not maintain.
 
 `durable-files` has no lock operation, and `turso_core` never calls `File::lock_file` on this
 target, so the adapter's `lock_file` and `unlock_file` succeed without a host call. The component
-imports no lock function and loads on `dekopon:storage` 0.1.0 and 0.1.1 hosts alike.
+imports no lock function.
 
 Durability is the host call, not the guest's `sync` and not the invocation. Each `write-at`,
 `truncate`, and `remove` is applied as it is made, and a failed invocation is not rolled back —
-which is what makes an over-budget batch terminal rather than merely refused.
+which is why a batch that is refused partway keeps the statements it had committed.
 
 ## Three things that will bite a modification
 
 **The WAL must be truncated before the invocation ends.** Turso never checkpoints on its own. Left
-alone the log grows without bound, and once it exceeds the host's `max_read_bytes_per_call`
-(256 KiB by default) *every* later invocation — including a pure `SELECT` — fails with a terminal
-quota error and the namespace becomes permanently unreadable. `PRAGMA wal_checkpoint(TRUNCATE)` at
-the end of `exec` holds it at zero bytes. Removing that line ships something that passes its tests
-and dies in week two.
+alone the log grows without bound, and once it exceeds the 256 KiB the host allows in one read,
+*every* later invocation — including a pure `SELECT` — fails with a terminal quota error and the
+namespace becomes permanently unreadable. `PRAGMA wal_checkpoint(TRUNCATE)` at the end of `exec`
+holds it at zero bytes. Removing that line ships something that passes its tests and dies in week
+two.
 
 **Reads must be zero-filled by the adapter.** `durable-files` returns only the bytes that exist and
 the contract delegates the zero-fill to its caller. Turso treats any short read as a hard
 `CompletionError::ShortRead`, so `pread` fills the tail itself.
 
-**Entropy must be chunked.** The host caps one `random-bytes` call at `max_entropy_bytes_per_call`
-(256 bytes) and rejects anything larger rather than returning a short buffer, so an unchunked
-request leaves the destination silently unfilled.
+**Entropy must be chunked.** The host caps one `random-bytes` call at 256 bytes and rejects anything
+larger rather than returning a short buffer, so an unchunked request leaves the destination silently
+unfilled.
 
 ## What is not available
 
@@ -143,7 +138,7 @@ sandbox with no timezone database should do, but it is a silent divergence from 
 ## Using it
 
 The component grants nothing on its own. Configure a separate Cedar permit and storage
-constraints (scope, byte and entropy budgets, and quota) for each capability you enable.
+constraints (interface, access and scope) for each capability you enable.
 The intended scopes are `instance` for personal notes, `space` for channel notes and `team`
 for team notes. Channel notes require a channel mapped to a space, and team notes require
 a broker that supports team storage. The broker opens the store named by the grant.
@@ -234,8 +229,7 @@ wasm-tools metadata show /tmp/unstripped.wasm
 
 Every `processed-by` row must be `rustc`, `wit-component`, or `wit-bindgen-rust`. A `clang` row
 means the C aegis was linked in and the pure-rust cfg regressed. CI asserts this, along with the
-absence of `wasm-bindgen`, `js-sys`, and `wasi` from the dependency graph, and that the only core
-import is `dekopon:storage/durable-files@0.1.0`.
+absence of `wasm-bindgen`, `js-sys`, and `wasi` from the dependency graph.
 
 ## Testing
 
