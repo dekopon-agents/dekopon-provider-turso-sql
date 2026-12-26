@@ -811,14 +811,11 @@ async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
         .1
 }
 
-/// What happens when a batch outgrows the log, and what the store looks like afterwards.
+/// These small inserts commit separately. At one 64 KiB page per commit, about 256 commits fill
+/// the log to the default 16 MiB file limit. Multi-page commits fill it sooner.
 ///
-/// Each single-row insert commits on its own and appends a 64 KiB page to the write-ahead log, so
-/// the log meets the host's 16 MiB file limit at about the 256th and that write is refused.
-///
-/// The host has no invocation rollback, so the inserts before it are kept. It hands the refusal to
-/// the engine and lets the call run on, so the closing `PRAGMA wal_checkpoint(TRUNCATE)` still
-/// empties the log and the store stays readable. The call itself fails for quota.
+/// The quota refusal leaves earlier commits intact. Here the committed pages fit in `main.db`,
+/// so the closing checkpoint can empty the log and the next call can read the rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
     let broker = broker().await;
@@ -850,7 +847,7 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
         "expected a quota refusal, got {error}"
     );
 
-    // Stdout is still a whole object, holding the statements that committed.
+    // Each completed insert here committed on its own, so we can count them on stdout.
     let output: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
     let committed = output["results"].as_array().expect("results").len();
     assert!((1..1000).contains(&committed), "{committed} committed");
@@ -873,12 +870,7 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
     assert_eq!(rows(&output, 1)[0], json!(["survivor"]), "{output}");
 }
 
-/// The workaround for the ceiling above, and the reason it is a ceiling on *statements*.
-///
-/// Each statement outside an explicit transaction commits on its own, and a commit appends a whole
-/// 64 KiB page to the log — so the cost is per statement, not per row, and roughly 256 of them
-/// reach the 16 MiB file limit whatever they contain. Inside one `BEGIN`/`COMMIT` they share
-/// pages, and the same thousand rows fit comfortably.
+/// In one transaction the same thousand small inserts can share pages and fit in the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot() {
     let broker = broker().await;
