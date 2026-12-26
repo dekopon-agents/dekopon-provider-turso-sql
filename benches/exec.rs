@@ -78,9 +78,8 @@ fn exec_floor(bencher: divan::Bencher) {
 /// Marginal write cost. A fresh namespace per iteration, built untimed, so the tree the rows land
 /// in is the same size every time.
 ///
-/// It stops at 200 because these are implicit transactions: each statement commits on its own, and
-/// a commit appends a whole 64 KiB page to the log, so about 256 of them reach the host's 16 MiB file
-/// limit whatever they contain. `insert_rows_in_one_transaction` below is the same work without that.
+/// We stop at 200 because each insert commits separately. At one 64 KiB page per commit, about
+/// 256 commits fill the log to the default 16 MiB file limit. Multi-page commits fill it sooner.
 #[divan::bench(args = [1, 100, 200], sample_count = 10, sample_size = 1)]
 fn insert_rows(bencher: divan::Bencher, rows: usize) {
     bencher

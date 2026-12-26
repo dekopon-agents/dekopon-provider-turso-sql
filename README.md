@@ -41,36 +41,38 @@ A `SELECT` that fails partway also shows the rows it had already streamed. When 
 write for quota, stdout is whole in the same way, but the call fails with the host's refusal, which
 does not name the statement.
 
-**Wrap bulk writes in a transaction.** A statement sent outside `BEGIN` commits on its own, and a
-commit appends a whole 64 KiB page to the write-ahead log, which is emptied only when the call ends.
-So the cost is per *statement*, not per row: the log reaches the host's file limit (`maxFileBytes`,
-16 MiB by default) at about the 256th commit, however little each one writes, and that statement is
-refused for quota. The same rows between one `BEGIN` and one `COMMIT` share pages, and a thousand of
-them land comfortably:
+**Before retrying a failed batch, check which writes committed.** A statement can appear on
+stdout even if its changes were rolled back. Earlier commits survive a later error or quota
+refusal. For example, suppose the table `n(v INTEGER PRIMARY KEY)` already contains `1`.
+
+```console
+$ turso "INSERT INTO n VALUES(2)" BEGIN "INSERT INTO n VALUES(3)" bad
+{"results":[{"sql":"INSERT INTO n VALUES(2)","rows":[]},{"sql":"BEGIN","rows":[]},{"sql":"INSERT INTO n VALUES(3)","rows":[]}]}
+statement 4: near "bad": syntax error; the transaction was rolled back, so nothing since BEGIN was saved
+```
+
+Both inserts appear on stdout. The first committed before `BEGIN`. The confirmed rollback undid
+only the changes since `BEGIN`, so `SELECT v FROM n ORDER BY v` returns `1` and `2`. Retry only
+the insert of `3`. If the error instead says `rolling back the transaction failed`, the earlier
+commit still stands, but the outcome since `BEGIN` is unknown. Check for `3` before resending it.
+
+If every statement runs but the transaction is still open, the provider attempts to roll it back
+before the closing checkpoint. On successful cleanup the call fails with `open-transaction`
+("BEGIN without COMMIT; rolled back").
+
+**Wrap bulk writes in a transaction.** Outside a transaction each insert commits separately.
+At one 64 KiB page per commit, about 256 commits fill the write-ahead log to the default
+16 MiB file limit (`maxFileBytes`). Commits that write more pages fill it sooner. Inserts
+between `BEGIN` and `COMMIT` can share pages, so the bulk load test fits a thousand small rows
+in one transaction.
 
 ```json
 {"statements":["BEGIN","INSERT INTO note(body) VALUES('a')","INSERT INTO note(body) VALUES('b')","COMMIT"]}
 ```
 
-**A refused batch keeps what it had committed.** The storage host applies writes per host call and
-has no invocation rollback, so the statements before the refused one stay, and the closing checkpoint
-still empties the log. The store reads and writes as before. Look at what landed before sending the
-batch again.
-
-A call that ends inside `BEGIN` — a statement failed mid-transaction, or `COMMIT` never came — is
-rolled back before the closing checkpoint, so the statements that committed earlier in the same
-call are kept and the log is still truncated. The call fails either way. When every statement ran,
-the error is `open-transaction` ("BEGIN without COMMIT; rolled back"). When a statement failed, its
-own error also says what was lost:
-
-```console
-$ turso BEGIN "INSERT INTO note(body) VALUES('a')" bad COMMIT
-{"results":[{"sql":"BEGIN","rows":[]},{"sql":"INSERT INTO note(body) VALUES('a')","rows":[]}]}
-statement 3: near "bad": syntax error; the transaction was rolled back, so nothing since BEGIN was saved
-```
-
-Stdout still lists the statements that ran before the failure, though their changes are gone. If the
-rollback itself fails, the error says that instead, after the statement's own.
+When the log fills, the host refuses the write for quota. The closing checkpoint can empty the
+log only if the committed pages fit in `main.db`. If that file is full, the checkpoint can fail
+and even a later `SELECT` may be refused.
 
 ## The `turso` command word
 
@@ -112,18 +114,16 @@ change cannot silently introduce a sidecar this adapter does not maintain.
 target, so the adapter's `lock_file` and `unlock_file` succeed without a host call. The component
 imports no lock function.
 
-Durability is the host call, not the guest's `sync` and not the invocation. Each `write-at`,
-`truncate`, and `remove` is applied as it is made, and a failed invocation is not rolled back —
-which is why a batch that is refused partway keeps the statements it had committed.
+The host applies each `write-at`, `truncate`, and `remove` as it is made. It does not wait for the
+guest's `sync` or roll back a failed invocation.
 
 ## Three things that will bite a modification
 
 **The WAL must be truncated before the invocation ends.** Turso never checkpoints on its own. Left
 alone the log grows without bound, and once it exceeds the 256 KiB the host allows in one read,
 *every* later invocation — including a pure `SELECT` — fails with a terminal quota error and the
-namespace becomes permanently unreadable. `PRAGMA wal_checkpoint(TRUNCATE)` at the end of `exec`
-holds it at zero bytes. Removing that line ships something that passes its tests and dies in week
-two.
+namespace becomes permanently unreadable. A successful `PRAGMA wal_checkpoint(TRUNCATE)` at the end
+of `exec` leaves the log at zero bytes.
 
 **Reads must be zero-filled by the adapter.** `durable-files` returns only the bytes that exist and
 the contract delegates the zero-fill to its caller. Turso treats any short read as a hard
@@ -175,7 +175,7 @@ getrandom 0.2 and 0.3 custom registrations; Cargo also located this workspace
 member by git revision. The adapter supplies the two clock seams the Turso fork
 declares. Consumers provide the entropy registrations needed by their own wasm
 graph. Use `dekopon_turso_sql_io::with_database` to install authorized storage,
-open `main.db` with the provider's PRAGMAs, and checkpoint its WAL even when
+open `main.db` with the provider's PRAGMAs, and attempt a WAL checkpoint even when
 SQL/output fails.
 
 A capability that only looks things up can ask for read-only storage and use
