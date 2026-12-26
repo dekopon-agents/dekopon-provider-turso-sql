@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0] - 2026-12-26
+
+- feat: name the columns, drop storage counters, and keep output whole on errors (#30)
+- feat: open a database for reading only in dekopon-turso-sql-io (#31)
+- feat!: build on the dekopon 0.133.0 SDK and import durable-files@0.2.0 (#33)
+- fix: say when a failed statement's transaction was rolled back (#34)
+- Clarify which Turso writes survive a failed batch (#35)
+- Release from main, without a pull request (#32)
+
 ## [0.8.0] - 2026-12-22
 
 ### Added
