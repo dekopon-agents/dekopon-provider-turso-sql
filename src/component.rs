@@ -190,9 +190,18 @@ fn exec(
         |connection, engine| {
             write(out, b"{\"results\":[")?;
             let ran = statements.iter().enumerate().try_for_each(|(index, sql)| {
-                run(connection, engine, index, sql, out).map_err(|error| ExecError {
-                    message: format!("statement {}: {}", index + 1, error.message),
-                    ..error
+                // Read first: for some errors the engine has rolled back by the time they return.
+                let in_transaction = !connection.get_auto_commit();
+                run(connection, engine, index, sql, out).map_err(|error| {
+                    let undone = if in_transaction {
+                        roll_back(connection)
+                    } else {
+                        String::new()
+                    };
+                    ExecError {
+                        message: format!("statement {}: {}{undone}", index + 1, error.message),
+                        ..error
+                    }
                 })
             });
             // Closed on an error too, so what finished before it still parses.
@@ -201,6 +210,20 @@ fn exec(
         },
     )
 }
+
+/// Makes sure the transaction a failed statement ran in is rolled back, and returns what its
+/// error adds about that.
+fn roll_back(connection: &Arc<Connection>) -> String {
+    // Still open after most errors. After others, an integer overflow or a failed
+    // `INSERT OR ROLLBACK` among them, the engine has already rolled it back.
+    if !connection.get_auto_commit()
+        && let Err(error) = connection.execute("ROLLBACK")
+    {
+        return format!("; rolling back the transaction failed: {error}");
+    }
+    "; the transaction was rolled back, so nothing since BEGIN was saved".to_owned()
+}
+
 fn write(out: &mut Stdout, bytes: &[u8]) -> Result<(), ExecError> {
     out.write_all(bytes)
         .map_err(|error| failure("output", &format!("cannot write SQL results: {error}")))
@@ -435,6 +458,32 @@ mod tests {
         assert_eq!(
             sql_to_json(&SqlValue::from_slice(&[1, 2, 3]).unwrap()),
             json!({"blob": 3})
+        );
+    }
+    #[test]
+    fn a_rollback_that_fails_is_not_reported_as_done() {
+        let engine: Arc<dyn IO> = Arc::new(io::turso_core::MemoryIO::new());
+        let database =
+            io::turso_core::Database::open_file(engine, ":memory:", Arc::new(SqliteDialect))
+                .unwrap();
+        let connection = database.connect().unwrap();
+        connection.execute("CREATE TABLE t(a)").unwrap();
+        connection.execute("BEGIN").unwrap();
+        // The engine refuses to roll back while a write is unfinished.
+        let mut unfinished = connection
+            .prepare("INSERT INTO t VALUES(1), (2) RETURNING a")
+            .unwrap();
+        while !matches!(unfinished.step().unwrap(), StepResult::Row) {}
+        let failed = roll_back(&connection);
+        assert!(
+            failed.starts_with("; rolling back the transaction failed: ")
+                && failed.contains("cannot rollback transaction"),
+            "{failed}"
+        );
+        drop(unfinished);
+        assert_eq!(
+            roll_back(&connection),
+            "; the transaction was rolled back, so nothing since BEGIN was saved"
         );
     }
     #[test]

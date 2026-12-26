@@ -146,6 +146,139 @@ async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() {
     }
 }
 
+/// A failed statement's error says when it cost the statements before it, and only then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_statement_says_when_its_transaction_was_rolled_back() {
+    let broker = broker().await;
+    let undone = "; the transaction was rolled back, so nothing since BEGIN was saved";
+    let insert = "INSERT INTO n VALUES(2)";
+    // The plugin rolls these back.
+    let syntax = "bad";
+    let duplicate = "INSERT INTO n VALUES(1)";
+    // The engine has already rolled these back when it returns the error.
+    let overflow = "SELECT abs(-9223372036854775807 - 1)";
+    let or_rollback = "INSERT OR ROLLBACK INTO n VALUES(1)";
+    for (statements, failed, detail, rolled_back, kept) in [
+        (
+            vec!["BEGIN", insert, "INSERT INTO n VALUES(3)", syntax, "COMMIT"],
+            4,
+            "near \"bad\": syntax error",
+            true,
+            json!([[1]]),
+        ),
+        (
+            vec!["BEGIN", insert, duplicate, "COMMIT"],
+            3,
+            "UNIQUE constraint failed",
+            true,
+            json!([[1]]),
+        ),
+        (
+            vec!["BEGIN", insert, overflow, "COMMIT"],
+            3,
+            "overflow",
+            true,
+            json!([[1]]),
+        ),
+        (
+            vec!["BEGIN", insert, or_rollback, "COMMIT"],
+            3,
+            "UNIQUE constraint failed",
+            true,
+            json!([[1]]),
+        ),
+        // What committed before `BEGIN` is kept.
+        (
+            vec![insert, "BEGIN", "INSERT INTO n VALUES(3)", syntax],
+            4,
+            "syntax error",
+            true,
+            json!([[1], [2]]),
+        ),
+        (
+            vec![insert, "BEGIN", "INSERT INTO n VALUES(3)", overflow],
+            4,
+            "overflow",
+            true,
+            json!([[1], [2]]),
+        ),
+        // No transaction was open, so nothing was undone.
+        (
+            vec![insert, syntax],
+            2,
+            "syntax error",
+            false,
+            json!([[1], [2]]),
+        ),
+        (
+            vec![insert, overflow],
+            2,
+            "overflow",
+            false,
+            json!([[1], [2]]),
+        ),
+        (
+            vec!["BEGIN", insert, "COMMIT", syntax],
+            4,
+            "syntax error",
+            false,
+            json!([[1], [2]]),
+        ),
+        (
+            vec!["BEGIN", insert, "COMMIT", overflow],
+            4,
+            "overflow",
+            false,
+            json!([[1], [2]]),
+        ),
+    ] {
+        broker
+            .invoke(
+                "turso.exec",
+                exec(&[
+                    "DROP TABLE IF EXISTS n",
+                    "CREATE TABLE n(v INTEGER PRIMARY KEY)",
+                    duplicate,
+                ]),
+            )
+            .await
+            .expect("the table starts with one row");
+
+        let error = broker
+            .invoke("turso.exec", exec(&statements))
+            .await
+            .expect_err("the call fails");
+        let (status, message) = error.provider_failure().expect("provider failure");
+        let message = message.trim_end();
+        assert_eq!(status, 1, "{statements:?}: {message}");
+        let named = format!("statement {failed}: ");
+        assert!(message.starts_with(&named), "{statements:?}: {message}");
+        assert!(message.contains(detail), "{statements:?}: {message}");
+        assert_eq!(
+            message.ends_with(undone),
+            rolled_back,
+            "{statements:?}: {message}"
+        );
+        assert_eq!(
+            message.contains("rolled back"),
+            rolled_back,
+            "{statements:?}: {message}"
+        );
+        let printed: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
+        assert_eq!(
+            printed["results"].as_array().map(Vec::len),
+            Some(failed - 1),
+            "{statements:?}: {printed}"
+        );
+
+        let read = broker
+            .invoke("turso.exec", exec(&["SELECT v FROM n ORDER BY v"]))
+            .await
+            .expect("the store still reads");
+        assert_eq!(read["results"][0]["rows"], kept, "{statements:?}");
+    }
+}
+
 /// The durability claim: a commit is the invocation transaction, not the guest's `sync`.
 #[tokio::test(flavor = "multi_thread")]
 async fn separate_invocations_share_one_database() {
