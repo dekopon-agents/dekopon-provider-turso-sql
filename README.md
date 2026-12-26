@@ -59,8 +59,18 @@ batch again.
 
 A call that ends inside `BEGIN` — a statement failed mid-transaction, or `COMMIT` never came — is
 rolled back before the closing checkpoint, so the statements that committed earlier in the same
-call are kept and the log is still truncated. The call fails either way: with the statement's own
-error, or with `open-transaction` ("BEGIN without COMMIT; rolled back") when every statement ran.
+call are kept and the log is still truncated. The call fails either way. When every statement ran,
+the error is `open-transaction` ("BEGIN without COMMIT; rolled back"). When a statement failed, its
+own error also says what was lost:
+
+```console
+$ turso BEGIN "INSERT INTO note(body) VALUES('a')" bad COMMIT
+{"results":[{"sql":"BEGIN","rows":[]},{"sql":"INSERT INTO note(body) VALUES('a')","rows":[]}]}
+statement 3: near "bad": syntax error; the transaction was rolled back, so nothing since BEGIN was saved
+```
+
+Stdout still lists the statements that ran before the failure, though their changes are gone. If the
+rollback itself fails, the error says that instead, after the statement's own.
 
 ## The `turso` command word
 
