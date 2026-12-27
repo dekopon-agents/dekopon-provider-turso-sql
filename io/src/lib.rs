@@ -38,14 +38,10 @@ pub(crate) fn with_storage<T>(storage: Storage<DurableFiles>, run: impl FnOnce()
     let _reset = Reset;
     run()
 }
-fn storage<T>(call: impl FnOnce(&Storage<DurableFiles>) -> T) -> T {
-    STORAGE.with(|cell| {
-        call(
-            cell.borrow()
-                .as_ref()
-                .expect("authorized storage installed"),
-        )
-    })
+fn storage<T>(
+    call: impl FnOnce(&Storage<DurableFiles>) -> std::result::Result<T, df::StorageError>,
+) -> std::result::Result<T, df::StorageError> {
+    STORAGE.with(|cell| call(cell.borrow().as_ref().ok_or(df::StorageError::Io)?))
 }
 use turso_core::io::FileSyncType;
 use turso_core::{
@@ -488,5 +484,40 @@ impl File for DekoponFile {
     fn size(&self) -> Result<u64> {
         bump(|trace| trace.size += 1);
         self.file.size().map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_storage_skips_the_operation() {
+        let mut called = false;
+        let result = storage(|_| {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(df::StorageError::Io)));
+        assert!(!called);
+    }
+
+    #[test]
+    fn missing_storage_leaves_entropy_untouched() {
+        let mut bytes = [0xa5; 8];
+        assert_eq!(fill_entropy(&mut bytes), 0);
+        assert_eq!(bytes, [0xa5; 8]);
+    }
+
+    #[test]
+    fn missing_storage_preserves_clock_and_file_id_fallbacks() {
+        assert_eq!(__dekopon_monotonic_time_ns(), 0);
+        assert_eq!(__dekopon_wall_time_ms(), 0);
+        let expected = turso_core::io::FileId::from_path_hash(DATABASE);
+        assert!(
+            DekoponIo::new()
+                .file_id(DATABASE)
+                .is_ok_and(|id| id == expected)
+        );
     }
 }
