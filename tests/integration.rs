@@ -10,26 +10,39 @@
 
 mod support;
 
+use dekopon_broker_host::BrokerHostError;
 use dekopon_provider_sdk::{CommandRunOutcome, provider};
 use dekopon_provider_sdk_testkit::conformance;
 use dekopon_turso_sql_provider::TursoSqlProvider;
 use serde_json::{Value, json};
-use support::broker;
+use support::{TestError, broker};
 
 fn exec(statements: &[&str]) -> Value {
     json!({ "statements": statements })
 }
 
 /// Pulls the rows of the n-th statement out of the response envelope.
-fn rows(output: &Value, index: usize) -> &Vec<Value> {
+fn rows(output: &Value, index: usize) -> Result<&Vec<Value>, TestError> {
     output["results"][index]["rows"]
         .as_array()
-        .unwrap_or_else(|| panic!("statement {index} has no rows array in {output}"))
+        .ok_or_else(|| TestError::Host(format!("statement {index} has no rows array in {output}")))
+}
+
+#[test]
+fn missing_or_malformed_rows_name_the_statement() {
+    for output in [
+        json!({"results": [{"rows": []}]}),
+        json!({"results": [{"rows": []}, {}]}),
+        json!({"results": [{"rows": []}, {"rows": {}}]}),
+    ] {
+        let error = rows(&output, 1).expect_err("the second statement needs a rows array");
+        assert!(error.to_string().contains("statement 1 "), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn creates_a_table_writes_a_row_and_reads_it_back() {
-    let broker = broker().await;
+async fn creates_a_table_writes_a_row_and_reads_it_back() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     let output = broker
         .invoke(
@@ -43,13 +56,14 @@ async fn creates_a_table_writes_a_row_and_reads_it_back() {
         .await
         .expect("the statement batch runs");
 
-    assert_eq!(rows(&output, 2).len(), 1, "{output}");
-    assert_eq!(rows(&output, 2)[0], json!([1, "first"]));
+    assert_eq!(rows(&output, 2)?.len(), 1, "{output}");
+    assert_eq!(rows(&output, 2)?[0], json!([1, "first"]));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_statement_that_returns_values_names_its_columns() {
-    let broker = broker().await;
+async fn a_statement_that_returns_values_names_its_columns() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     let create = "CREATE TABLE round(who TEXT, drink TEXT)";
     let insert = "INSERT INTO round VALUES('Ben','coffee')";
@@ -77,12 +91,14 @@ async fn a_statement_that_returns_values_names_its_columns() {
             {"sql": update, "rows": []},
         ]})
     );
+    Ok(())
 }
 
 /// An error at any point leaves stdout a whole object holding the statements that finished.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() {
-    let broker = broker().await;
+async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() -> Result<(), TestError>
+{
+    let broker = broker().await?;
     broker
         .invoke(
             "turso.exec",
@@ -144,12 +160,13 @@ async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() {
         });
         assert_eq!(printed, json!({"results": results}), "{statements:?}");
     }
+    Ok(())
 }
 
 /// A failed statement's error says when it cost the statements before it, and only then.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_statement_says_when_its_transaction_was_rolled_back() {
-    let broker = broker().await;
+async fn a_failed_statement_says_when_its_transaction_was_rolled_back() -> Result<(), TestError> {
+    let broker = broker().await?;
     let undone = "; the transaction was rolled back, so nothing since BEGIN was saved";
     let insert = "INSERT INTO n VALUES(2)";
     // The plugin rolls these back.
@@ -277,12 +294,13 @@ async fn a_failed_statement_says_when_its_transaction_was_rolled_back() {
             .expect("the store still reads");
         assert_eq!(read["results"][0]["rows"], kept, "{statements:?}");
     }
+    Ok(())
 }
 
 /// The durability claim: a commit is the invocation transaction, not the guest's `sync`.
 #[tokio::test(flavor = "multi_thread")]
-async fn separate_invocations_share_one_database() {
-    let broker = broker().await;
+async fn separate_invocations_share_one_database() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     broker
         .invoke(
@@ -311,14 +329,16 @@ async fn separate_invocations_share_one_database() {
         .await
         .expect("a fourth invocation reads the first three");
 
-    assert_eq!(rows(&output, 0).len(), 2, "{output}");
-    assert_eq!(rows(&output, 0)[0], json!(["first"]));
-    assert_eq!(rows(&output, 0)[1], json!(["second"]));
+    assert_eq!(rows(&output, 0)?.len(), 2, "{output}");
+    assert_eq!(rows(&output, 0)?[0], json!(["first"]));
+    assert_eq!(rows(&output, 0)?[1], json!(["second"]));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() {
-    let broker = broker().await;
+async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() -> Result<(), TestError>
+{
+    let broker = broker().await?;
 
     broker
         .invoke(
@@ -336,7 +356,7 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() {
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("count before delete");
-    assert_eq!(rows(&counted, 0)[0], json!([2]), "{counted}");
+    assert_eq!(rows(&counted, 0)?[0], json!([2]), "{counted}");
 
     broker
         .invoke("turso.exec", exec(&["DELETE FROM note"]))
@@ -349,7 +369,8 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() {
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("count after delete, in a later invocation");
-    assert_eq!(rows(&emptied, 0)[0], json!([0]), "{emptied}");
+    assert_eq!(rows(&emptied, 0)?[0], json!([0]), "{emptied}");
+    Ok(())
 }
 
 /// The regression test this suite exists for.
@@ -362,8 +383,8 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() {
 /// The page size is 64 KiB, so four un-truncated frames already exceed the 256 KiB ceiling. The
 /// twenty write invocations below clear it by a wide margin.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() {
-    let broker = broker().await;
+async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     broker
         .invoke(
@@ -387,22 +408,23 @@ async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() {
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("a plain read still works after twenty write invocations");
-    assert_eq!(rows(&output, 0)[0], json!([20]), "{output}");
+    assert_eq!(rows(&output, 0)?[0], json!([20]), "{output}");
 
     // Corroboration on disk: the namespace holds the database and its log, and their combined
     // size stays far below what twenty un-truncated 64 KiB frames would have produced.
-    let bytes = broker.storage_bytes_added();
+    let bytes = broker.storage_bytes_added()?;
     assert!(
         bytes < 20 * 64 * 1024,
         "durable bytes grew to {bytes}, which is WAL accumulation"
     );
+    Ok(())
 }
 
 /// A downstream close must not strand committed WAL frames. Without the closing
 /// checkpoint, eight implicit commits exceed the host's 256 KiB read ceiling.
 #[tokio::test(flavor = "multi_thread")]
-async fn downstream_close_still_checkpoints_written_rows() {
-    let broker = broker().await;
+async fn downstream_close_still_checkpoints_written_rows() -> Result<(), TestError> {
+    let broker = broker().await?;
     let mut sql = vec!["CREATE TABLE note(body TEXT)".to_owned()];
     sql.extend((0..8).map(|n| format!("INSERT INTO note(body) VALUES('row-{n}')")));
     // Larger than pipe buffers; the reader closes after the small write
@@ -423,15 +445,16 @@ async fn downstream_close_still_checkpoints_written_rows() {
         .await
         .expect("early close must not strand a WAL larger than the read quota");
     assert_eq!(
-        rows(&read, 0)[0],
+        rows(&read, 0)?[0],
         json!([8]),
         "{read}: no statement after the closed stream ran"
     );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn vacuum_is_refused_with_the_provider_s_own_code() {
-    let broker = broker().await;
+async fn vacuum_is_refused_with_the_provider_s_own_code() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     for sql in ["VACUUM", "VACUUM INTO 'copy.db'"] {
         let error = broker.invoke("turso.exec", exec(&[sql])).await.unwrap_err();
@@ -442,11 +465,12 @@ async fn vacuum_is_refused_with_the_provider_s_own_code() {
             "{sql}: {error}"
         );
     }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn malformed_sql_surfaces_the_engine_s_own_message() {
-    let broker = broker().await;
+async fn malformed_sql_surfaces_the_engine_s_own_message() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     let error = broker
         .invoke("turso.exec", exec(&["SELECT FROM WHERE"]))
@@ -459,17 +483,23 @@ async fn malformed_sql_surfaces_the_engine_s_own_message() {
     assert_eq!(status, 1, "{message}");
     // The engine's own diagnostic, not a generic one: a caller has to be able to fix the SQL.
     assert!(!message.is_empty(), "{message}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_capability_is_refused() {
-    let broker = broker().await;
+async fn an_unknown_capability_is_refused() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     let error = broker
         .invoke("turso.nope", exec(&["SELECT 1"]))
         .await
         .expect_err("turso.nope is undeclared");
+    let Some(BrokerHostError::UnknownCapability { capability }) = error.invocation_error() else {
+        return Err(error);
+    };
+    assert_eq!(capability.as_str(), "turso.nope");
     assert_eq!(error.provider_failure(), None, "{error}");
+    Ok(())
 }
 
 /// The `turso` command word, exercised across the `run-command` export the component actually
@@ -478,8 +508,8 @@ async fn an_unknown_capability_is_refused() {
 /// A proposal is the rewrite, not its result, so the last leg runs the proposal through `invoke`
 /// to close the loop: the word and the capability have to agree about the input shape.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
-    let broker = broker().await;
+async fn the_command_word_renders_help_proposes_and_reads_a_pipe() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     let help = broker
         .run_command("turso", &["--help".to_owned()], false)
@@ -527,8 +557,8 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
         .unwrap_or_else(|| panic!("the first example needs no store flag: {first}"));
     assert!(first.starts_with("SELECT "), "{first}");
     // A new store has no tables, and the example has to answer there too.
-    let output = run_sql(&broker, None, "turso.exec", &[first], None).await;
-    assert!(rows(&output, 0).is_empty(), "{output}");
+    let output = run_sql(&broker, None, "turso.exec", &[first], None).await?;
+    assert!(rows(&output, 0)?.is_empty(), "{output}");
 
     let examples: Vec<_> = stdout
         .lines()
@@ -548,10 +578,10 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
         &[create, create, save, save, lookup, delete, lookup],
         None,
     )
-    .await;
-    assert_eq!(rows(&output, 4).len(), 1);
-    assert_eq!(rows(&output, 4)[0][0], "staging");
-    assert!(rows(&output, 6).is_empty());
+    .await?;
+    assert_eq!(rows(&output, 4)?.len(), 1);
+    assert_eq!(rows(&output, 4)?[0][0], "staging");
+    assert!(rows(&output, 6)?.is_empty());
 
     let empty = broker
         .run_command("turso", &[], false)
@@ -606,10 +636,10 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
         .invoke_with_stdin(capability.as_str(), input, Some(b"SELECT 17"))
         .await
         .expect("the word's own proposal invokes");
-    assert_eq!(rows(&output, 0)[0], json!([17]), "{output}");
+    assert_eq!(rows(&output, 0)?[0], json!([17]), "{output}");
     // The proposal carries only a marker; the statement comes from the later pipe.
     // Empty pipe is rejected before opening the database.
-    let bytes_before = broker.storage_bytes_added();
+    let bytes_before = broker.storage_bytes_added()?;
     let proposal = json!({"statements": [], "stdin_statement": true});
     let error = broker
         .invoke_with_stdin("turso.exec", proposal, Some(b" \n "))
@@ -622,7 +652,7 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
         "{error}"
     );
     assert_eq!(
-        broker.storage_bytes_added(),
+        broker.storage_bytes_added()?,
         bytes_before,
         "empty pipe did no storage work"
     );
@@ -640,15 +670,16 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() {
             .is_some_and(|(status, _)| status == 2)
     );
     assert_eq!(
-        broker.storage_bytes_added(),
+        broker.storage_bytes_added()?,
         bytes_before,
         "zero-byte pipe did no storage work"
     );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn store_flags_require_sql_and_must_come_first_and_alone() {
-    let broker = broker().await;
+async fn store_flags_require_sql_and_must_come_first_and_alone() -> Result<(), TestError> {
+    let broker = broker().await?;
     for (flag, other) in [("--channel", "--team"), ("--team", "--channel")] {
         for args in [
             vec![flag],
@@ -673,11 +704,12 @@ async fn store_flags_require_sql_and_must_come_first_and_alone() {
         };
         assert_eq!(error.code, "usage");
     }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() {
-    let broker = broker().await;
+async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() -> Result<(), TestError> {
+    let broker = broker().await?;
     let stores = [
         (None, "turso.exec", "personal"),
         (Some("--channel"), "turso.channel-exec", "channel"),
@@ -686,14 +718,14 @@ async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() {
     for (flag, expected, body) in stores {
         let create = "CREATE TABLE note(body TEXT)";
         let insert = format!("INSERT INTO note VALUES('{body}')");
-        run_sql(&broker, flag, expected, &[create, &insert], None).await;
+        run_sql(&broker, flag, expected, &[create, &insert], None).await?;
     }
 
     let select = "SELECT body FROM note";
     for (flag, expected, body) in stores {
         for output in [
-            run_sql(&broker, flag, expected, &[select], None).await,
-            run_sql(&broker, flag, expected, &["-"], Some(select.as_bytes())).await,
+            run_sql(&broker, flag, expected, &[select], None).await?,
+            run_sql(&broker, flag, expected, &["-"], Some(select.as_bytes())).await?,
         ] {
             assert_eq!(
                 output,
@@ -702,6 +734,7 @@ async fn each_command_proposes_its_own_grant_and_reads_only_its_writes() {
             );
         }
     }
+    Ok(())
 }
 
 async fn run_sql(
@@ -710,21 +743,18 @@ async fn run_sql(
     expected: &str,
     statements: &[&str],
     stdin: Option<&[u8]>,
-) -> Value {
+) -> Result<Value, TestError> {
     let argv: Vec<_> = flag
         .into_iter()
         .chain(statements.iter().copied())
         .map(str::to_owned)
         .collect();
-    let proposal = broker
-        .run_command("turso", &argv, stdin.is_some())
-        .await
-        .unwrap();
+    let proposal = broker.run_command("turso", &argv, stdin.is_some()).await?;
     let CommandRunOutcome::Proposed {
         capability, input, ..
     } = proposal
     else {
-        panic!("{argv:?}: {proposal:?}");
+        return Err(TestError::Host(format!("{argv:?}: {proposal:?}")));
     };
     assert_eq!(capability.as_str(), expected);
     if stdin.is_some() {
@@ -735,18 +765,18 @@ async fn run_sql(
     broker
         .invoke_with_stdin(capability.as_str(), input, stdin)
         .await
-        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn component_registry_is_compiled_once_per_test_binary() {
-    let _broker = broker().await;
+async fn component_registry_is_compiled_once_per_test_binary() -> Result<(), TestError> {
+    let _broker = broker().await?;
     assert_eq!(support::registry_loads(), 1);
+    Ok(())
 }
 
 #[test]
-fn actual_component_conforms_to_typed_storage_contract() {
-    conformance::<TursoSqlProvider>(support::component())
+fn actual_component_conforms_to_typed_storage_contract() -> Result<(), TestError> {
+    conformance::<TursoSqlProvider>(support::component()?)
         .expect("typed manifest, help and imports agree with the real component");
     let manifest = provider::manifest::<TursoSqlProvider>().expect("typed manifest");
     assert_eq!(
@@ -763,6 +793,7 @@ fn actual_component_conforms_to_typed_storage_contract() {
             .iter()
             .all(|cap| cap.effect == dekopon_provider_sdk::EffectKind::LocalWrite)
     );
+    Ok(())
 }
 
 /// The cheap regression gate that runs on every CI run, in place of the benchmarks.
@@ -773,8 +804,8 @@ fn actual_component_conforms_to_typed_storage_contract() {
 /// The bounds are loose on purpose. They exist to catch a change that makes the engine flush per
 /// row — the difference between two calls and twenty — not to pin a number that will drift.
 #[tokio::test(flavor = "multi_thread")]
-async fn host_calls_stay_near_two_per_inserted_row() {
-    let broker = broker().await;
+async fn host_calls_stay_near_two_per_inserted_row() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     broker
         .invoke(
@@ -784,8 +815,8 @@ async fn host_calls_stay_near_two_per_inserted_row() {
         .await
         .expect("schema commits");
 
-    let one = insert_rows(&broker, 1).await;
-    let many = insert_rows(&broker, 200).await;
+    let one = insert_rows(&broker, 1).await?;
+    let many = insert_rows(&broker, 200).await?;
     let per_row = (many.saturating_sub(one)) as f64 / 199.0;
 
     println!("host calls: floor+1 row = {one}, 200 rows = {many}, marginal = {per_row:.2}/row");
@@ -796,10 +827,11 @@ async fn host_calls_stay_near_two_per_inserted_row() {
         per_row < 4.0,
         "{per_row:.2} host calls per row; a flush per row would look like this"
     );
+    Ok(())
 }
 
 /// Inserts the rows and returns the storage calls the host counted.
-async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
+async fn insert_rows(broker: &support::Broker, rows: usize) -> Result<u64, TestError> {
     let statements: Vec<String> = (0..rows)
         .map(|index| format!("INSERT INTO note(body) VALUES('row-{index}')"))
         .collect();
@@ -807,8 +839,7 @@ async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
     broker
         .invoke_counting_host_calls("turso.exec", exec(&borrowed))
         .await
-        .unwrap_or_else(|error| panic!("{rows} inserts must succeed: {error}"))
-        .1
+        .map(|(_, calls)| calls)
 }
 
 /// These small inserts commit separately. At one 64 KiB page per commit, about 256 commits fill
@@ -817,8 +848,8 @@ async fn insert_rows(broker: &support::Broker, rows: usize) -> u64 {
 /// The quota refusal leaves earlier commits intact. Here the committed pages fit in `main.db`,
 /// so the closing checkpoint can empty the log and the next call can read the rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
-    let broker = broker().await;
+async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() -> Result<(), TestError> {
+    let broker = broker().await?;
 
     broker
         .invoke(
@@ -853,7 +884,7 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
     assert!((1..1000).contains(&committed), "{committed} committed");
 
     // The log was emptied, or this many pages would be far past what one read may return.
-    let bytes = broker.storage_bytes_added();
+    let bytes = broker.storage_bytes_added()?;
     assert!(bytes < 1024 * 1024, "{bytes} durable bytes remain");
 
     let output = broker
@@ -866,14 +897,16 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() {
         )
         .await
         .expect("the store still reads");
-    assert_eq!(rows(&output, 0)[0], json!([committed + 1, 1]), "{output}");
-    assert_eq!(rows(&output, 1)[0], json!(["survivor"]), "{output}");
+    assert_eq!(rows(&output, 0)?[0], json!([committed + 1, 1]), "{output}");
+    assert_eq!(rows(&output, 1)?[0], json!(["survivor"]), "{output}");
+    Ok(())
 }
 
 /// In one transaction the same thousand small inserts can share pages and fit in the log.
 #[tokio::test(flavor = "multi_thread")]
-async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot() {
-    let broker = broker().await;
+async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot()
+-> Result<(), TestError> {
+    let broker = broker().await?;
 
     let mut statements = vec![
         "CREATE TABLE note(id INTEGER PRIMARY KEY, body TEXT)".to_owned(),
@@ -893,25 +926,28 @@ async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot(
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("the bulk load committed");
-    assert_eq!(rows(&output, 0)[0], json!([1000]), "{output}");
+    assert_eq!(rows(&output, 0)?[0], json!([1000]), "{output}");
+    Ok(())
 }
 
 /// `prepare` compiles only the first command and stops at the next token after `;`, so a second
 /// statement in one argument or one pipe would be dropped while the call reported success.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() {
-    let broker = broker().await;
+async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs()
+-> Result<(), TestError> {
+    let broker = broker().await?;
     broker
         .invoke("turso.exec", exec(&["CREATE TABLE note(body TEXT)"]))
         .await
         .expect("the table is created");
 
     let two = "INSERT INTO note VALUES('a'); INSERT INTO note VALUES('b')";
-    broker
+    let error = broker
         .invoke("turso.exec", exec(&[two]))
         .await
         .expect_err("two statements in one argument are refused");
-    broker
+    assert!(error.provider_failure().is_some(), "{error}");
+    let error = broker
         .invoke_with_stdin(
             "turso.exec",
             json!({"statements": [], "stdin_statement": true}),
@@ -919,6 +955,7 @@ async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() 
         )
         .await
         .expect_err("two piped statements are refused");
+    assert!(error.provider_failure().is_some(), "{error}");
     broker
         .invoke_with_stdin(
             "turso.exec",
@@ -932,31 +969,35 @@ async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs() 
         .invoke("turso.exec", exec(&["SELECT body FROM note"]))
         .await
         .expect("the table reads");
-    assert_eq!(rows(&output, 0), &vec![json!(["e"])], "{output}");
+    assert_eq!(rows(&output, 0)?, &vec![json!(["e"])], "{output}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unfinished_transaction_keeps_the_calls_earlier_commits_readable() {
-    let broker = broker().await;
+async fn an_unfinished_transaction_keeps_the_calls_earlier_commits_readable()
+-> Result<(), TestError> {
+    let broker = broker().await?;
 
     let mut statements = vec!["CREATE TABLE note(body TEXT)"];
     statements.extend(["INSERT INTO note VALUES('n')"; 6]);
     statements.extend(["BEGIN", "INSERT INTO missing VALUES(1)"]);
-    broker
+    let error = broker
         .invoke("turso.exec", exec(&statements))
         .await
         .expect_err("the insert into a missing table fails");
+    assert!(error.provider_failure().is_some(), "{error}");
 
     let output = broker
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("the earlier commits read back");
-    assert_eq!(rows(&output, 0), &vec![json!([6])], "{output}");
+    assert_eq!(rows(&output, 0)?, &vec![json!([6])], "{output}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_begin_without_commit_is_rolled_back_and_reported() {
-    let broker = broker().await;
+async fn a_begin_without_commit_is_rolled_back_and_reported() -> Result<(), TestError> {
+    let broker = broker().await?;
     broker
         .invoke("turso.exec", exec(&["CREATE TABLE note(body TEXT)"]))
         .await
@@ -977,5 +1018,6 @@ async fn a_begin_without_commit_is_rolled_back_and_reported() {
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
         .expect("the table reads");
-    assert_eq!(rows(&output, 0), &vec![json!([0])], "{output}");
+    assert_eq!(rows(&output, 0)?, &vec![json!([0])], "{output}");
+    Ok(())
 }
