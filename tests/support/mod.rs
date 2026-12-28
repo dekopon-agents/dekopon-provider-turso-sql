@@ -15,6 +15,7 @@ use dekopon_storage_host::{StorageEvidence, StorageGrantRequest, StorageHost, St
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -22,13 +23,13 @@ use std::{
     },
 };
 
-pub fn component() -> PathBuf {
+pub fn component() -> Result<PathBuf, TestError> {
     let path = PathBuf::from(
         std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
-            .expect("DEKOPON_PROVIDER_COMPONENT must point at the built component"),
+            .ok_or_else(|| host("DEKOPON_PROVIDER_COMPONENT must point at the built component"))?,
     );
-    assert!(path.exists(), "{} is missing", path.display());
-    path.canonicalize().expect("canonical component")
+    path.canonicalize()
+        .map_err(|error| host(format_args!("component {}: {error}", path.display())))
 }
 
 struct Shared {
@@ -71,11 +72,14 @@ impl std::fmt::Display for TestError {
     }
 }
 impl TestError {
+    pub fn invocation_error(&self) -> Option<&BrokerHostError> {
+        match self {
+            Self::Host(_) => None,
+            Self::Invocation { failure, .. } => Some(&failure.error),
+        }
+    }
     pub fn provider_failure(&self) -> Option<(u8, &str)> {
-        let Self::Invocation { failure, .. } = self else {
-            return None;
-        };
-        match failure.error.as_ref() {
+        match self.invocation_error()? {
             BrokerHostError::ProviderFailure { status, stderr, .. } => Some((*status, stderr)),
             _ => None,
         }
@@ -87,99 +91,106 @@ impl TestError {
         }
     }
 }
+impl From<std::io::Error> for TestError {
+    fn from(error: std::io::Error) -> Self {
+        host(error)
+    }
+}
 fn host(e: impl std::fmt::Display) -> TestError {
     TestError::Host(e.to_string())
 }
 
-pub async fn broker() -> Broker {
+pub async fn broker() -> Result<Broker, TestError> {
     broker_for(component).await
 }
 
 /// One component per test binary: the first caller's is the one that is loaded.
-pub async fn broker_for(component: fn() -> PathBuf) -> Broker {
+pub async fn broker_for(
+    component: fn() -> Result<PathBuf, TestError>,
+) -> Result<Broker, TestError> {
     let serial = SERIAL
         .get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
         .lock_owned()
         .await;
     let shared = SHARED
-        .get_or_init(|| async {
-            let root = tempfile::tempdir().expect("temporary storage root");
-            let storage_root = root
-                .path()
-                .canonicalize()
-                .expect("real path")
-                .join("storage");
+        .get_or_try_init(|| async {
+            // StorageHost rejects group-writable parents even under a permissive umask.
+            let root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let storage_root = root.path().canonicalize()?.join("storage");
             let storage =
-                StorageHost::open(&storage_root, StorageLimits::default()).expect("storage host");
+                StorageHost::open(&storage_root, StorageLimits::default()).map_err(host)?;
             let registry = Arc::new(
                 BrokerProviderRegistry::load_with_storage(
-                    [component()],
+                    [component()?],
                     BrokerHostLimits::default(),
                     Some(storage.clone()),
                 )
                 .await
-                .expect("checked component loads"),
+                .map_err(host)?,
             );
             REGISTRY_LOADS.fetch_add(1, Ordering::Relaxed);
             // A test binary has one async initialization. All test tasks use this cached registry.
-            Shared {
+            Ok::<_, TestError>(Shared {
                 _root: root,
                 root: storage_root,
                 storage,
                 registry,
-            }
+            })
         })
-        .await;
-    Broker {
+        .await?;
+    Ok(Broker {
         shared,
         test: TEST.fetch_add(1, Ordering::Relaxed),
         invocation: AtomicU64::new(0),
         _serial: serial,
-        bytes_before: data_bytes(&shared.root),
-    }
+        bytes_before: data_bytes(&shared.root)?,
+    })
 }
-fn data_bytes(root: &Path) -> u64 {
-    fn visit(path: &Path, total: &mut u64) {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                if let Ok(metadata) = entry.metadata() {
-                    if metadata.is_dir() {
-                        visit(&entry.path(), total);
-                    } else {
-                        *total += metadata.len();
-                    }
-                }
+fn data_bytes(root: &Path) -> std::io::Result<u64> {
+    fn visit(path: &Path, total: &mut u64) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                visit(&entry.path(), total)?;
+            } else {
+                *total += metadata.len();
             }
         }
+        Ok(())
     }
     let mut total = 0;
-    visit(&root.join("namespaces"), &mut total);
-    total
+    visit(&root.join("namespaces"), &mut total)?;
+    Ok(total)
 }
 /// Every stored database file by path, to show that a call left each byte as it was. The host's
 /// own lock and identity files beside them are left out.
 pub type Files = BTreeMap<PathBuf, Vec<u8>>;
 
-fn read_files(path: &Path, files: &mut Files) {
-    for entry in std::fs::read_dir(path).expect("storage directory reads") {
-        let path = entry.expect("storage entry").path();
-        if path.is_dir() {
-            read_files(&path, files);
+fn read_files(path: &Path, files: &mut Files) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            read_files(&path, files)?;
         } else if path.parent().is_some_and(|dir| dir.ends_with("data")) {
-            let bytes = std::fs::read(&path).expect("stored file reads");
+            let bytes = std::fs::read(&path)?;
             files.insert(path, bytes);
         }
     }
+    Ok(())
 }
 impl Broker {
-    pub fn stored_files(&self) -> Files {
+    pub fn stored_files(&self) -> std::io::Result<Files> {
         let mut files = Files::new();
-        read_files(&self.shared.root.join("namespaces"), &mut files);
-        files
+        read_files(&self.shared.root.join("namespaces"), &mut files)?;
+        Ok(files)
     }
-    pub fn storage_bytes_added(&self) -> u64 {
-        data_bytes(&self.shared.root).saturating_sub(self.bytes_before)
+    pub fn storage_bytes_added(&self) -> std::io::Result<u64> {
+        Ok(data_bytes(&self.shared.root)?.saturating_sub(self.bytes_before))
     }
     pub async fn run_command(
         &self,
@@ -258,7 +269,11 @@ impl Broker {
         )
         .parse()
         .map_err(host)?;
-        let (provider, _) = capability.as_str().split_once('.').expect("qualified id");
+        let (provider, _) = capability.as_str().split_once('.').ok_or_else(|| {
+            host(format_args!(
+                "expected a qualified capability id: {capability}"
+            ))
+        })?;
         // Each test, and within it each shipped capability, gets its own fixture conversation,
         // hence its own durable store. The test component's capabilities share one.
         let store = if provider == "turso" {
@@ -290,7 +305,7 @@ impl Broker {
             invocation,
             capability,
             Actor::Agent { agent },
-            TraceId::new(*b"dekopon-testkit!").expect("trace id"),
+            TraceId::new(*b"dekopon-testkit!").map_err(host)?,
             input,
         );
         let authorized = AuthorizationGate::new()

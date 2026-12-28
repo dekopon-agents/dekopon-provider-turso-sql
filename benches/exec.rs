@@ -18,24 +18,32 @@ fn main() {
     divan::main();
 }
 
+// Divan times returned values, so returning an Err would record a failed sample.
+fn fail(stage: &str, error: impl std::fmt::Display) -> ! {
+    eprintln!("exec benchmark: {stage}: {error}");
+    std::process::exit(1)
+}
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("multi-thread runtime")
+            .unwrap_or_else(|error| fail("multi-thread runtime", error))
     })
 }
 
 fn broker() -> Broker {
-    runtime().block_on(support::broker())
+    runtime()
+        .block_on(support::broker())
+        .unwrap_or_else(|error| fail("broker setup", error))
 }
 
 fn run(broker: &Broker, statements: Vec<String>) {
     runtime()
         .block_on(broker.invoke("turso.exec", json!({"statements": statements})))
-        .expect("statements run");
+        .unwrap_or_else(|error| fail("running statements", error));
 }
 
 fn seeded(rows: usize) -> Broker {
