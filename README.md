@@ -17,7 +17,7 @@ JS interop, or C.
 | `turso --channel` | `turso.channel-exec` | Notes about this channel. |
 | `turso --team` | `turso.team-exec` | Notes about how the team or a shared system works. |
 
-All three are `local-write` capabilities. Each takes an ordered array of SQL statements and
+All three commands require durable files. Each takes an ordered array of SQL statements and
 streams one JSON object to stdout, holding each statement's column names and rows.
 
 ```json
@@ -231,7 +231,7 @@ Requires the pinned toolchain and `wasm-tools`, because component encoding is no
 versions and the build is meant to be reproducible:
 
 ```console
-rustup toolchain install 1.98.1 --profile minimal
+rustup toolchain install 1.100.1 --profile minimal
 cargo install wasm-tools --version 1.264.0 --locked
 ../provider-workflows/build.sh
 ```

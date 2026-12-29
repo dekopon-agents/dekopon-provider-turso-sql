@@ -2,7 +2,7 @@
 name = "turso-sql-io-test-component"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Test-only component that opens the shared database through dekopon-turso-sql-io"
 publish = false
@@ -14,7 +14,7 @@ doctest = false
 
 [dependencies]
 clap = { version = "=4.6.6", features = ["derive"] }
-dekopon-provider-sdk = "=0.133.0"
+dekopon-provider-sdk.workspace = true
 dekopon-turso-sql-io = { path = "../../io" }
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }

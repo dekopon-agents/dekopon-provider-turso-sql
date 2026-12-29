@@ -2,7 +2,7 @@
 name = "dekopon-turso-sql-io"
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Shared Turso SQL durable-files adapter for Dekopon components"
 repository = "https://github.com/dekopon-agents/dekopon-provider-turso-sql"
@@ -12,7 +12,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-dekopon-provider-sdk = "=0.133.0"
+dekopon-provider-sdk.workspace = true
 
 # dekopon-agents/turso, branch `dekopon`. The fork carries only what
 # wasm32-unknown-unknown needs; see that commit for the upstreamable split.

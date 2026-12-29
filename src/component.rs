@@ -5,7 +5,6 @@ use clap::Parser;
 use dekopon_provider_sdk::provider::{
     self, Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use io::turso_core::{
     Connection, Dialect, IO, SqliteDialect, Statement, StepResult, Value as SqlValue,
 };
@@ -132,8 +131,6 @@ macro_rules! sql_capability {
             type Provider = TursoSqlProvider;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $description;
-            const EFFECT: EffectKind = EffectKind::LocalWrite;
-            const RISK: RiskLevel = RiskLevel::Medium;
             type Input = ExecInput;
             type Needs = Storage<DurableFiles>;
             type Error = ExecError;
@@ -496,7 +493,7 @@ mod tests {
         );
     }
     #[test]
-    fn manifest_keeps_three_local_write_grants() {
+    fn manifest_keeps_three_commands_with_the_same_input_schema() {
         let m = provider::manifest::<TursoSqlProvider>().unwrap();
         assert_eq!(m.id.as_str(), "turso");
         assert_eq!(m.command_words, ["turso"]);
@@ -504,8 +501,6 @@ mod tests {
         assert_eq!(m.capabilities.len(), ids.len());
         for (capability, id) in m.capabilities.iter().zip(ids) {
             assert_eq!(capability.id.as_str(), id);
-            assert_eq!(capability.effect, EffectKind::LocalWrite);
-            assert_eq!(capability.risk, RiskLevel::Medium);
             assert_eq!(capability.input_schema, m.capabilities[0].input_schema);
             assert_eq!(capability.input_schema["additionalProperties"], false);
         }

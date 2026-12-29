@@ -3,7 +3,6 @@
 use dekopon_provider_sdk::provider::{
     Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use dekopon_turso_sql_io::{
     fill_entropy, read_only_message, trace_snapshot,
     turso_core::{Connection, LimboError},
@@ -65,8 +64,6 @@ impl Capability for Write {
     type Provider = Component;
     const NAME: &'static str = "write";
     const DESCRIPTION: &'static str = "Runs statements through with_database";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = WriteInput;
     type Needs = Storage<DurableFiles>;
     type Error = SqlError;
@@ -94,8 +91,6 @@ impl Capability for Read {
     type Provider = Component;
     const NAME: &'static str = "read";
     const DESCRIPTION: &'static str = "Runs statements through with_database_read_only";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;
     type Needs = Storage<DurableFiles>;
     type Error = SqlError;
