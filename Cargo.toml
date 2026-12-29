@@ -9,7 +9,7 @@ dekopon-provider-sdk = "=0.226.0"
 
 [package]
 name = "dekopon-turso-sql-provider"
-version = "0.8.0"
+version = "0.14.0"
 edition = "2024"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
