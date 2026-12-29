@@ -154,14 +154,14 @@ sandbox with no timezone database should do, but it is a silent divergence from 
 
 ## Using it
 
-Try the example on Unix with Python 3.11+. It uses Turso provider **0.8.0** and
-**dekopon-brokerd 0.132.0** (tested at core `366ac10a`).
+Try the example on Unix with Python 3.11+ and the tested versions below.
 
-1. In a [Dekopon checkout](https://github.com/dekopon-agents/dekopon), run
-   `cargo build --locked -p dekopon-brokerd` and add its absolute `target/debug`
-   directory to PATH.
-2. In this repository, [build the component](#building) or place a
-   [release asset](#releases) named `turso-sql-provider.wasm` in the root.
+1. In a [Dekopon checkout](https://github.com/dekopon-agents/dekopon) at `3442a6a7`,
+   run `cargo build --locked -p dekopon-brokerd` to build **dekopon-brokerd 0.132.0**.
+   Prepend its absolute `target/debug` directory to PATH.
+2. Download `turso-sql-provider.wasm` from the
+   [Turso provider v0.12.0 release](https://github.com/dekopon-agents/dekopon-provider-turso-sql/releases/tag/v0.12.0)
+   into this repository's root, or [build the component](#building) here.
    The Dekopon image omits this component.
 3. Run the [offline exercise](examples/notes/try.py) from this repository's root.
 
