@@ -916,13 +916,15 @@ async fn checkpoint_over_quota(tail: &[&str]) -> Result<Value, TestError> {
     // These commits fit in the empty log but grow main.db past 256 pages.
     let mut statements = vec![insert; 10];
     statements.extend_from_slice(tail);
-    let error = broker
-        .invoke("turso.exec", exec(&statements))
-        .await
-        .expect_err("the host refuses the checkpoint");
+    let Err(error) = broker.invoke("turso.exec", exec(&statements)).await else {
+        return Err(TestError::Host(
+            "expected a checkpoint quota refusal".into(),
+        ));
+    };
     assert_eq!(error.provider_failure(), None, "{error}");
     assert!(error.to_string().contains("quota"), "{error}");
-    let output: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
+    let output: Value = serde_json::from_slice(error.stdout())
+        .map_err(|parse| TestError::Host(format!("invalid stdout after {error}: {parse}")))?;
     let results: Vec<_> = statements
         .iter()
         .map(|sql| json!({"sql": sql, "rows": []}))
