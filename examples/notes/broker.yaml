@@ -1,0 +1,37 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+policiesPath: policies.cedar
+strict: true
+providers: [turso-sql-provider.wasm]
+storage:
+  rootPath: state
+  maxRootBytes: 2147483648
+  maxNamespaceBytes: 67108864
+  maxFileBytes: 16777216
+  maxOpenHandles: 256
+
+identities:
+  - uid: 1000
+    principal: gateway
+    actor: {type: service, principal: gateway}
+    attestor:
+      namespaces: ["drn:slack:user:tdemo:*", "drn:slack:channel:tdemo:*"]
+principals:
+  one:   {subjects: ["drn:slack:user:tdemo:uone"]}
+  two:   {subjects: ["drn:slack:user:tdemo:utwo"]}
+  guest: {subjects: ["drn:slack:user:tdemo:uguest"]}
+  room:  {subjects: ["drn:slack:channel:tdemo:cnotes"]}
+
+capabilities:
+  turso:
+    constraints: {timeoutMs: 30000}
+    capabilities:
+      turso.exec:
+        constraints:
+          storage: {interface: durable-files, access: read-write, scope: instance, namespace: turso}
+      turso.channel-exec:
+        constraints:
+          storage: {interface: durable-files, access: read-write, scope: space}
+      turso.team-exec:
+        constraints:
+          storage: {interface: durable-files, access: read-write, scope: agent, namespace: turso-team}

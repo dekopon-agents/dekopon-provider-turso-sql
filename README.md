@@ -2,6 +2,8 @@
 
 SQLite-compatible SQL inside a Wasm component, backed by broker-owned durable files.
 
+[Try personal, channel and team notes offline](#using-it) with a local broker and synthetic chats.
+
 The engine is [`turso_core`](https://github.com/tursodatabase/turso) — a pure-Rust SQLite rewrite —
 compiled to `wasm32-unknown-unknown` from the [`dekopon-agents/turso`](https://github.com/dekopon-agents/turso)
 fork. It reaches storage, entropy, and both clocks only through
@@ -152,23 +154,58 @@ sandbox with no timezone database should do, but it is a silent divergence from 
 
 ## Using it
 
-The component grants nothing on its own. Configure a separate Cedar permit and storage
-constraints (interface, access and scope) for each capability you enable.
-The intended scopes are `instance` for personal notes, `space` for channel notes and `team`
-for team notes. Channel notes require a channel mapped to a space, and team notes require
-a broker that supports team storage. The broker opens the store named by the grant.
-The SQL input carries no scope or identifiers.
-See [the broker's configuration reference](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md).
+Try the example on Unix with Python 3.11+. It uses Turso provider **0.8.0** and
+**dekopon-brokerd 0.132.0** (tested at core `366ac10a`).
 
-Drop `turso-sql-provider.wasm` into a provider directory the broker loads:
+1. In a [Dekopon checkout](https://github.com/dekopon-agents/dekopon), run
+   `cargo build --locked -p dekopon-brokerd` and add its absolute `target/debug`
+   directory to PATH.
+2. In this repository, [build the component](#building) or place a
+   [release asset](#releases) named `turso-sql-provider.wasm` in the root.
+   The Dekopon image omits this component.
+3. Run the [offline exercise](examples/notes/try.py) from this repository's root.
 
-```yaml
-providers:
-  - /opt/dekopon/providers
+```sh
+python3 examples/notes/try.py
 ```
 
-It is not shipped in the Dekopon container image. An 8 MB SQL engine is not something every
-deployment should carry, so fetch the release asset for the tag you want and stage it yourself.
+Expect `ok` from the configuration check, then SQL results and refusals. The script
+exits zero if they match. It copies [broker.yaml](examples/notes/broker.yaml),
+[policies.cedar](examples/notes/policies.cedar) and the component into a private
+temporary directory, substitutes your UID for the synthetic gateway and runs
+`dekopon-brokerd check --materialized broker.yaml` there. It starts a local broker
+on a Unix socket and removes the stores when done. Any process under that UID can
+act as the gateway during the exercise. No Slack connection, model or credentials are needed.
+
+The script creates the same `note` table in each store. After `one` writes `shared`
+with `--team`, `two` reads it in another DM. Plain `turso` returns `personal` for
+`one` and `second` for `two`. In a thread of `cnotes`, `two` reads `channel` with
+`--channel`. In the guest DM, plain `turso 'SELECT 1'` succeeds and `--team`
+returns `turso.team-exec isn't granted in this chat`.
+
+### Who can read and write each store?
+
+The flag selects a capability. Cedar decides who can use it through `gateway` as agent
+`notes`. The broker opens the database using that capability's `durable-files` grant
+and the attested chat context. SQL carries no store ID. All three commands need
+`read-write`, even for a query. There is no `team` storage scope.
+
+| Command | Scope and database key | Access in the example |
+|---|---|---|
+| `turso` | `instance` — namespace `turso`, agent and resolved speaker principal | `one`, `two` and `guest` each have their own notes. Cedar limits this grant to DMs. |
+| `turso --channel` | `space` — provider, agent, transport, workspace and channel. Omit `namespace`. | `one` and `two` share `cnotes` across threads. The channel subject `drn:slack:channel:tdemo:cnotes` maps to `room`. Both the speaker and `room` need permits. |
+| `turso --team` | `agent` — namespace `turso-team` and agent | `one` and `two` share all rows across DMs and unmapped channels. `guest` has no team permit. |
+
+Storage requires an attested chat. A mapped space is required for `space` and must be
+absent for `instance` and `agent`. In `cnotes` only `--channel` works. In unmapped
+`cother` only `--team` works for `one` and `two`. An unmapped channel is still public
+to its participants, which is why the personal permit also checks for a DM.
+
+Grant team access deliberately. Every permitted speaker can read, change or delete
+everyone's team notes, and replies can expose them to others in the chat. Keep private
+facts out. The broker rejects different scopes under the same explicit namespace,
+so team notes use `turso-team` and personal notes keep `turso`. Leave existing
+installations' storage roots, scopes, namespaces and mappings in place.
 
 ## Building
 
