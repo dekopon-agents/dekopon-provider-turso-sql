@@ -184,12 +184,14 @@ fn exec(
         input.statements.push(statement);
     }
     let statements = statements_of(&input)?;
-    io::with_database(
+    let mut begun = false;
+    let result = io::with_database(
         storage,
         |code, detail| failure(code, &detail),
         |connection, engine| {
             write(out, b"{\"results\":[")?;
-            let ran = statements.iter().enumerate().try_for_each(|(index, sql)| {
+            begun = true;
+            statements.iter().enumerate().try_for_each(|(index, sql)| {
                 // Read first: for some errors the engine has rolled back by the time they return.
                 let in_transaction = !connection.get_auto_commit();
                 run(connection, engine, index, sql, out).map_err(|error| {
@@ -203,12 +205,19 @@ fn exec(
                         ..error
                     }
                 })
-            });
-            // Closed on an error too, so what finished before it still parses.
-            let closed = write(out, b"]}");
-            ran.and(closed)
+            })
         },
-    )
+    );
+    if !begun {
+        return result;
+    }
+    // The host can replace the checkpoint error with its own quota refusal.
+    let end: &[u8] = if matches!(&result, Err(error) if error.code.as_str() == "checkpoint") {
+        br#"],"saved":"Every statement ran and its changes are saved. Sending them again would do them twice."}"#
+    } else {
+        b"]}"
+    };
+    result.and(write(out, end))
 }
 
 /// Makes sure the transaction a failed statement ran in is rolled back, and returns what its

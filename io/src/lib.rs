@@ -55,6 +55,7 @@ pub const DATABASE: &str = "main.db";
 pub const PAGE_SIZE: u32 = 65_536;
 /// The per-connection page cache size.
 pub const CACHE_PAGES: u32 = 256;
+const CHECKPOINT: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
 /// Opens `main.db` for writing, creating it if it is absent, and checkpoints it before returning.
 pub fn with_database<T, E>(
@@ -94,17 +95,30 @@ pub fn with_database<T, E>(
         };
         // Turso does not checkpoint automatically. Never strand WAL frames when
         // stdout closes early or the user's SQL fails after earlier commits.
-        let checkpoint = checkpoint_sql(&connection, &engine, "PRAGMA wal_checkpoint(TRUNCATE)");
+        let checkpoint = checkpoint_sql(&connection, &engine, CHECKPOINT);
         let value = result?;
         rollback.map_err(|(_, detail)| error("rollback", detail))?;
-        checkpoint.map_err(|(_, detail)| error("checkpoint", detail))?;
-        if open {
-            return Err(error(
-                "open-transaction",
-                "BEGIN without COMMIT; rolled back".to_owned(),
-            ));
-        }
+        close_result(open, checkpoint).map_err(|(stage, detail)| error(stage, detail))?;
         Ok(value)
+    })
+}
+
+type SqlResult = std::result::Result<(), (&'static str, String)>;
+
+fn close_result(rolled_back: bool, checkpoint: SqlResult) -> SqlResult {
+    if rolled_back {
+        return Err((
+            "open-transaction",
+            "BEGIN without COMMIT; rolled back".to_owned(),
+        ));
+    }
+    checkpoint.map_err(|(_, detail)| {
+        (
+            "checkpoint",
+            format!(
+                "every statement ran and its changes are saved, but closing the database failed ({detail}); sending them again would do them twice"
+            ),
+        )
     })
 }
 
@@ -157,16 +171,21 @@ pub fn read_only_message(error: &LimboError) -> String {
     }
 }
 
-fn checkpoint_sql(
-    connection: &Arc<Connection>,
-    engine: &Arc<dyn IO>,
-    sql: &str,
-) -> std::result::Result<(), (&'static str, String)> {
+fn checkpoint_sql(connection: &Arc<Connection>, engine: &Arc<dyn IO>, sql: &str) -> SqlResult {
     let mut statement = connection
         .prepare(sql)
         .map_err(|e| ("prepare", e.to_string()))?;
     loop {
         match statement.step().map_err(|e| ("step", e.to_string()))? {
+            // Turso can signal a failed checkpoint in the first column and still reach Done.
+            StepResult::Row if sql == CHECKPOINT => {
+                let row = statement
+                    .row()
+                    .ok_or_else(|| ("step", "missing checkpoint row".to_owned()))?;
+                if row.get::<i64>(0).map_err(|e| ("step", e.to_string()))? != 0 {
+                    return Err(("busy", format!("{sql} returned busy")));
+                }
+            }
             StepResult::IO => engine.step().map_err(|e| ("io", e.to_string()))?,
             StepResult::Done => return Ok(()),
             StepResult::Interrupt => return Err(("interrupted", sql.to_owned())),
@@ -452,10 +471,12 @@ impl File for DekoponFile {
             trace.write_at += 1;
             trace.write_bytes += len as u64;
         });
-        match self.file.write_at(pos, buffer.as_slice()) {
-            Ok(()) => completion.complete(len as i32),
-            Err(error) => completion.error(completion_error(error, "durable-files write-at")),
-        }
+        // Return a synchronous refusal directly. Reporting it only through the
+        // completion can leave a multi-page checkpoint waiting indefinitely.
+        self.file
+            .write_at(pos, buffer.as_slice())
+            .map_err(|error| completion_error(error, "durable-files write-at"))?;
+        completion.complete(len as i32);
         Ok(completion)
     }
 
@@ -490,6 +511,20 @@ impl File for DekoponFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_checkpoint_reports_saved_changes_only_without_a_rollback() {
+        let failed = || Err(("step", "disk full".to_owned()));
+        let (stage, detail) = close_result(false, failed()).unwrap_err();
+        assert_eq!(stage, "checkpoint");
+        assert_eq!(
+            detail,
+            "every statement ran and its changes are saved, but closing the database failed (disk full); sending them again would do them twice"
+        );
+        let (stage, detail) = close_result(true, failed()).unwrap_err();
+        assert_eq!(stage, "open-transaction");
+        assert_eq!(detail, "BEGIN without COMMIT; rolled back");
+    }
 
     #[test]
     fn missing_storage_skips_the_operation() {

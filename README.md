@@ -56,9 +56,14 @@ only the changes since `BEGIN`, so `SELECT v FROM n ORDER BY v` returns `1` and 
 the insert of `3`. If the error instead says `rolling back the transaction failed`, the earlier
 commit still stands, but the outcome since `BEGIN` is unknown. Check for `3` before resending it.
 
+If only the closing checkpoint fails, stdout includes `"saved"` beside `"results"`, even when
+the host reports only a quota refusal. The call still fails, but replaying the batch can
+duplicate committed changes. `"saved"` covers only commits. An explicit `ROLLBACK` still undoes
+the changes in its transaction.
+
 If every statement runs but the transaction is still open, the provider attempts to roll it back
-before the closing checkpoint. On successful cleanup the call fails with `open-transaction`
-("BEGIN without COMMIT; rolled back").
+before the closing checkpoint. After a successful rollback the provider reports `open-transaction`
+("BEGIN without COMMIT; rolled back") and omits `"saved"` even if the checkpoint also fails.
 
 **Wrap bulk writes in a transaction.** Outside a transaction each insert commits separately.
 At one 64 KiB page per commit, about 256 commits fill the write-ahead log to the default
