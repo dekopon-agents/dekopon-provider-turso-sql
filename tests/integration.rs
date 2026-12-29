@@ -902,6 +902,53 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() -> Resu
     Ok(())
 }
 
+/// One blob per 64 KiB leaf page. Seed a fresh store each time, since a failed
+/// checkpoint can leave too much log for a later call to read.
+async fn checkpoint_over_quota(tail: &[&str]) -> Result<Value, TestError> {
+    let broker = broker().await?;
+    let insert = "INSERT INTO note VALUES(zeroblob(60000))";
+    let mut seed = vec!["BEGIN", "CREATE TABLE note(body BLOB)"];
+    seed.extend([insert; 248]);
+    seed.push("COMMIT");
+    broker.invoke("turso.exec", exec(&seed)).await?;
+    assert!((15 * 1024 * 1024..16 * 1024 * 1024).contains(&broker.storage_bytes_added()?));
+
+    // These commits fit in the empty log but grow main.db past 256 pages.
+    let mut statements = vec![insert; 10];
+    statements.extend_from_slice(tail);
+    let error = broker
+        .invoke("turso.exec", exec(&statements))
+        .await
+        .expect_err("the host refuses the checkpoint");
+    assert_eq!(error.provider_failure(), None, "{error}");
+    assert!(error.to_string().contains("quota"), "{error}");
+    let output: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
+    let results: Vec<_> = statements
+        .iter()
+        .map(|sql| json!({"sql": sql, "rows": []}))
+        .collect();
+    assert_eq!(output["results"], json!(results));
+    Ok(output)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkpoint_reports_saved_statements() -> Result<(), TestError> {
+    let output = checkpoint_over_quota(&[]).await?;
+    assert_eq!(
+        output["saved"],
+        "Every statement ran and its changes are saved. Sending them again would do them twice."
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkpoint_does_not_claim_a_rolled_back_insert_was_saved() -> Result<(), TestError>
+{
+    let output = checkpoint_over_quota(&["BEGIN", "INSERT INTO note VALUES(NULL)"]).await?;
+    assert!(output.get("saved").is_none(), "{output}");
+    Ok(())
+}
+
 /// In one transaction the same thousand small inserts can share pages and fit in the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot()
