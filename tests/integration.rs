@@ -783,7 +783,7 @@ fn actual_component_conforms_to_typed_storage_contract() -> Result<(), TestError
 #[tokio::test(flavor = "multi_thread")]
 async fn all_three_component_commands_require_durable_files() -> Result<(), TestError> {
     let broker = broker().await?;
-    let commands = &broker.manifest().capabilities;
+    let commands = &broker.manifest()?.capabilities;
     let ids = ["turso.exec", "turso.channel-exec", "turso.team-exec"];
     assert_eq!(commands.len(), ids.len());
     for (command, id) in commands.iter().zip(ids) {

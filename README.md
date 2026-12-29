@@ -15,7 +15,7 @@ JS interop, or C.
 | `turso --channel` | `turso.channel-exec` | Notes about this channel. |
 | `turso --team` | `turso.team-exec` | Notes about how the team or a shared system works. |
 
-All three are `local-write` capabilities. Each takes an ordered array of SQL statements and
+All three commands require durable files. Each takes an ordered array of SQL statements and
 streams one JSON object to stdout, holding each statement's column names and rows.
 
 ```json
