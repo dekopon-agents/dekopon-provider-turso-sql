@@ -184,6 +184,14 @@ fn read_files(path: &Path, files: &mut Files) -> std::io::Result<()> {
     Ok(())
 }
 impl Broker {
+    pub fn manifest(&self) -> &dekopon_provider_sdk::ProviderManifest {
+        self.shared
+            .registry
+            .manifests()
+            .next()
+            .expect("one component loaded")
+    }
+
     pub fn stored_files(&self) -> std::io::Result<Files> {
         let mut files = Files::new();
         read_files(&self.shared.root.join("namespaces"), &mut files)?;

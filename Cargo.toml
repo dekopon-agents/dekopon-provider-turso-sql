@@ -1,11 +1,17 @@
 [workspace]
 members = ["io", "tests/component"]
 
+[workspace.package]
+rust-version = "1.100.1"
+
+[workspace.dependencies]
+dekopon-provider-sdk = "=0.226.0"
+
 [package]
 name = "dekopon-turso-sql-provider"
 version = "0.8.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "SQLite-compatible SQL capabilities for Dekopon, as a Wasm component backed by Turso"
 repository = "https://github.com/dekopon-agents/dekopon-provider-turso-sql"
@@ -19,7 +25,7 @@ clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-dekopon-provider-sdk = "=0.133.0"
+dekopon-provider-sdk.workspace = true
 dekopon-turso-sql-io = { path = "io" }
 
 # Three getrandom majors are genuinely in the graph (0.2 via aes-gcm, 0.3 via
@@ -30,11 +36,11 @@ getrandom03 = { package = "getrandom", version = "0.3" }
 getrandom04 = { package = "getrandom", version = "0.4" }
 
 [dev-dependencies]
-dekopon-provider-sdk-testkit = "=0.133.0"
-dekopon-broker-host = "=0.133.0"
-dekopon-capability = "=0.133.0"
-dekopon-core = "=0.133.0"
-dekopon-storage-host = "=0.133.0"
+dekopon-provider-sdk-testkit = "=0.226.0"
+dekopon-broker-host = "=0.226.0"
+dekopon-capability = "=0.226.0"
+dekopon-core = "=0.226.0"
+dekopon-storage-host = "=0.226.0"
 tempfile = "3"
 divan = "0.1.21"
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }

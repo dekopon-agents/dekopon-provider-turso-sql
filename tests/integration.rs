@@ -11,7 +11,8 @@
 mod support;
 
 use dekopon_broker_host::BrokerHostError;
-use dekopon_provider_sdk::{CommandRunOutcome, provider};
+use dekopon_capability::StorageInterface;
+use dekopon_provider_sdk::{CapabilityNeed, CommandRunOutcome};
 use dekopon_provider_sdk_testkit::conformance;
 use dekopon_turso_sql_provider::TursoSqlProvider;
 use serde_json::{Value, json};
@@ -620,9 +621,7 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() -> Result<(),
         .await
         .expect("a piped statement is answered");
     let CommandRunOutcome::Proposed {
-        capability,
-        input,
-        secret_use: _,
+        capability, input, ..
     } = piped
     else {
         panic!("a piped statement becomes a proposal: {piped:?}");
@@ -778,21 +777,23 @@ async fn component_registry_is_compiled_once_per_test_binary() -> Result<(), Tes
 fn actual_component_conforms_to_typed_storage_contract() -> Result<(), TestError> {
     conformance::<TursoSqlProvider>(support::component()?)
         .expect("typed manifest, help and imports agree with the real component");
-    let manifest = provider::manifest::<TursoSqlProvider>().expect("typed manifest");
-    assert_eq!(
-        manifest
-            .capabilities
-            .iter()
-            .map(|cap| cap.id.as_str())
-            .collect::<Vec<_>>(),
-        ["turso.exec", "turso.channel-exec", "turso.team-exec"]
-    );
-    assert!(
-        manifest
-            .capabilities
-            .iter()
-            .all(|cap| cap.effect == dekopon_provider_sdk::EffectKind::LocalWrite)
-    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_three_component_commands_require_durable_files() -> Result<(), TestError> {
+    let broker = broker().await?;
+    let commands = &broker.manifest().capabilities;
+    let ids = ["turso.exec", "turso.channel-exec", "turso.team-exec"];
+    assert_eq!(commands.len(), ids.len());
+    for (command, id) in commands.iter().zip(ids) {
+        assert_eq!(command.id.as_str(), id);
+        assert_eq!(
+            command.needs,
+            [CapabilityNeed::Storage(StorageInterface::DurableFiles)],
+            "{id}"
+        );
+    }
     Ok(())
 }
 

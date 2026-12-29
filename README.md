@@ -194,7 +194,7 @@ Requires the pinned toolchain and `wasm-tools`, because component encoding is no
 versions and the build is meant to be reproducible:
 
 ```console
-rustup toolchain install 1.98.1 --profile minimal
+rustup toolchain install 1.100.1 --profile minimal
 cargo install wasm-tools --version 1.264.0 --locked
 ../provider-workflows/build.sh
 ```
