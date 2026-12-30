@@ -31,14 +31,15 @@ should be. Each line shows who asked, where, what, and the answer.
 
 ## Install
 
-These steps add personal notes to Dekopon's [starter](https://github.com/dekopon-agents/dekopon#try-it).
-Run them in the directory `render.py` made. They need Dekopon 0.226.0 or later.
+These steps add personal notes to Dekopon 0.226.0 or later. Work in the directory `render.py` made for
+the [starter](https://github.com/dekopon-agents/dekopon#try-it), or in your own broker's config directory.
 The starter runs both daemons as you, so anything else you run can read or change the notes. For real
-ones, [give the broker a user of its own](https://github.com/dekopon-agents/dekopon/blob/main/docs/security-model.md#current-local-process-boundary). For the channel's and the
-team's notes too, copy the grants from [examples/notes](examples/notes) and put in your own gateway, agent
-and people. A channel with notes is a principal too, `room` there, and needs its own permits.
+ones, [give the broker a user of its own](https://github.com/dekopon-agents/dekopon/blob/main/docs/security-model.md#current-local-process-boundary).
+For channel and team notes too, copy the grants from [examples/notes](examples/notes). In either case,
+use your own gateway, agent and people. A channel with notes is a principal too, `room` there, and needs
+its own permits.
 
-1. Download the plugin and check it.
+1. Install **by file** for the starter. Its `cli-probe` has no published image.
 
    ```sh
    cd providers
@@ -50,17 +51,19 @@ and people. A channel with notes is a principal too, `room` there, and needs its
    cd ..
    ```
 
-   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-turso-sql` by digest instead, with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
-
-2. In `broker.yaml`, add this under `providers:`
+   Add the file to the `providers:` list in `broker.yaml`.
 
    ```yaml
      - providers/turso-sql-provider.wasm
    ```
 
-   and this under `capabilities:`, with its indentation. It needs `read-write` even to look something up.
+   If all your broker's plugins come from a registry, you can instead
+   [install](https://dekopon-agents.github.io/providers/ship/#install)
+   `ghcr.io/dekopon-agents/provider-turso-sql` **by digest** in your full `providers.yaml`.
+   In `broker.yaml`, replace the `providers:` list with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}`.
+
+2. For either install, add this under `capabilities:` in `broker.yaml`. Even reads need `read-write`.
 
    ```yaml
      turso:
@@ -100,14 +103,22 @@ and people. A channel with notes is a principal too, `room` there, and needs its
         && context has conversation && context.conversation.kind == "directMessage" };
    ```
 
-4. In `catalog.yaml`, the agent's `instructions` say it has one command
-   and nothing else. Change both: it can also run
-   `turso`, starting with `turso --help`.
+4. In `catalog.yaml`, update the agent's `instructions` to say it can also run `turso`, starting with
+   `turso --help`. The starter says twice that it has only one command. Change both.
 
-5. Check the files, start the broker and the gateway as the starter shows, and ask.
+5. **By file**, run `dekopon-brokerd check broker.yaml`.
+
+   **By digest**, use a private check directory separate from the live store.
 
    ```sh
-   dekopon-brokerd check broker.yaml
+   dekopon-brokerd check broker.yaml --provider-set providers.yaml --store ./provider-check
+   ```
+
+   Before starting a managed broker, use `dekopon-brokerd provider sync` for its live lock and store.
+
+   For the starter, run both daemons as `render.py` shows and ask.
+
+   ```sh
    dekopon-gatewayd fauxlack post --from alice --in dalice 'Remember that I take my coffee black.'
    ```
 
