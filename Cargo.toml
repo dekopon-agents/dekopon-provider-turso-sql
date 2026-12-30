@@ -31,6 +31,7 @@ dekopon-turso-sql-io = { path = "io" }
 # Three getrandom majors are genuinely in the graph (0.2 via aes-gcm, 0.3 via
 # rand 0.9, 0.4 via rand 0.10). Each needs its custom backend registered
 # against the broker's entropy import; see src/component.rs.
+# The cfg is in rustflags, not .cargo/config.toml, because the shared build sets CARGO_ENCODED_RUSTFLAGS, which outranks it. Native checks must not see it.
 getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 getrandom03 = { package = "getrandom", version = "0.3" }
 getrandom04 = { package = "getrandom", version = "0.4" }

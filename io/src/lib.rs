@@ -1,22 +1,5 @@
-//! `turso_core::IO` and `turso_core::File` implemented over
-//! `dekopon:storage/durable-files`.
-//!
-//! The engine reaches nothing else. Storage, entropy, and both clocks all
-//! arrive through this module's host imports, which is what keeps the
-//! generated component free of WASI and of any platform dependency.
-//!
-//! Two properties are load-bearing and easy to lose in a refactor:
-//!
-//! * `pread` zero-fills. `durable-files` returns only the bytes that exist,
-//!   and the contract explicitly delegates the zero-fill to the adapter. Turso
-//!   treats any short read as a hard `CompletionError::ShortRead`.
-//! * Entropy is chunked. The host caps a single `random-bytes` call at
-//!   256 bytes and rejects anything larger outright, so an unchunked request
-//!   returns an error rather than a short buffer — which would otherwise leave
-//!   a caller's buffer silently unfilled.
-//!
-//! This crate defines the `__dekopon_monotonic_time_ns` and `__dekopon_wall_time_ms` clock seams
-//! the patched Turso engine declares; an embedder must not define them again.
+// This crate defines `__dekopon_monotonic_time_ns` and `__dekopon_wall_time_ms`, which the Turso
+// fork declares. An embedder must not define them again, and registers its own getrandom backends.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -49,15 +32,12 @@ use turso_core::{
     MonotonicInstant, OpenFlags, OpenOptions, Result, SqliteDialect, StepResult, WallClockInstant,
 };
 
-/// The fixed namespace database shared by all callers of this adapter.
+// The fixed namespace database shared by all callers of this adapter.
 pub const DATABASE: &str = "main.db";
-/// The page size used for both providers' database connections.
 pub const PAGE_SIZE: u32 = 65_536;
-/// The per-connection page cache size.
 pub const CACHE_PAGES: u32 = 256;
 const CHECKPOINT: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
-/// Opens `main.db` for writing, creating it if it is absent, and checkpoints it before returning.
 pub fn with_database<T, E>(
     storage: Storage<DurableFiles>,
     error: impl Fn(&'static str, String) -> E,
@@ -122,15 +102,10 @@ fn close_result(rolled_back: bool, checkpoint: SqlResult) -> SqlResult {
     })
 }
 
-/// Opens `main.db` for reading only, which is all a read-only storage grant allows.
-///
-/// Returns `Ok(None)` without calling `run` when the database was never created. One that was
-/// opened for writing and never written is there, with no tables. Rows a cut-off writer left in
-/// the write-ahead log are read, and the log is left for the next writer to checkpoint.
-///
-/// The engine refuses a write inside `run` with [`LimboError::ReadOnly`]; [`read_only_message`]
-/// words it for a caller. It does not refuse `PRAGMA wal_checkpoint`: under a read-only grant the
-/// storage host does, and that ends the whole call.
+// Returns `Ok(None)` when no database was ever made. Rows a cut-off writer left in the log are
+// read, and the log is left for the next writer. The engine refuses a write with
+// [`LimboError::ReadOnly`], but not `PRAGMA wal_checkpoint`: the storage host refuses that, and it
+// ends the whole call.
 pub fn with_database_read_only<T, E>(
     storage: Storage<DurableFiles>,
     error: impl Fn(&'static str, String) -> E,
@@ -161,8 +136,6 @@ pub fn with_database_read_only<T, E>(
     })
 }
 
-/// The engine's message for `error`, except that a write refused by
-/// [`with_database_read_only`] says so in words that name the database.
 pub fn read_only_message(error: &LimboError) -> String {
     if matches!(error, LimboError::ReadOnly) {
         "the database is open for reading only".to_owned()
@@ -195,13 +168,9 @@ fn checkpoint_sql(connection: &Arc<Connection>, engine: &Arc<dyn IO>, sql: &str)
     }
 }
 
-/// The host rejects a `random-bytes` request above this outright.
+// The host rejects a `random-bytes` request above this outright.
 const MAX_ENTROPY_PER_CALL: usize = 256;
 
-// ---------- call trace ----------
-
-/// Per-invocation host-call counters, so a component that links this adapter can
-/// see the exact I/O an engine produced.
 #[derive(Default, Clone)]
 pub struct Trace {
     pub opens: Vec<String>,
@@ -238,8 +207,6 @@ fn bump(update: impl FnOnce(&mut Trace)) {
     TRACE.with(|trace| update(&mut trace.borrow_mut()));
 }
 
-// ---------- error mapping ----------
-
 fn completion_error(error: df::StorageError, scope: &'static str) -> CompletionError {
     use std::io::ErrorKind;
     let kind = match error {
@@ -263,11 +230,7 @@ fn map_err(error: df::StorageError) -> LimboError {
     completion_error(error, "durable-files").into()
 }
 
-// ---------- entropy ----------
-
-/// Fills `dest` from the broker's entropy import, one bounded call at a time.
-/// Returns the number of bytes actually written, which is `dest.len()` unless
-/// the invocation's entropy budget ran out.
+// Returns the bytes written: fewer than `dest.len()` when the invocation's entropy budget ran out.
 pub fn fill_entropy(dest: &mut [u8]) -> usize {
     let mut filled = 0;
     while filled < dest.len() {
@@ -286,8 +249,6 @@ pub fn fill_entropy(dest: &mut [u8]) -> usize {
     filled
 }
 
-// ---------- clock seam consumed by the patched turso_core ----------
-
 #[unsafe(no_mangle)]
 pub extern "Rust" fn __dekopon_monotonic_time_ns() -> u64 {
     bump(|trace| trace.monotonic += 1);
@@ -299,8 +260,6 @@ pub extern "Rust" fn __dekopon_wall_time_ms() -> u64 {
     bump(|trace| trace.wall += 1);
     storage(|df| df.wall_time_ms()).unwrap_or(0)
 }
-
-// ---------- IO ----------
 
 pub(crate) struct DekoponIo {
     base_ns: Cell<u64>,
@@ -345,10 +304,8 @@ impl Clock for DekoponIo {
 
 impl IO for DekoponIo {
     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
-        // The shared-memory WAL backend is compiled out on this target, so a
-        // request for its sidecar means the engine took a path this adapter
-        // does not implement. Fail loudly rather than silently creating a file
-        // nothing will maintain.
+        // The shared-memory WAL is compiled out on this target, so its sidecar would be a file
+        // nothing maintains. Fail loudly.
         if path.ends_with("-shm") || path.ends_with("-tshm") {
             return Err(LimboError::InvalidArgument(format!(
                 "shared-memory WAL is not available on this target: {path}"
@@ -372,15 +329,14 @@ impl IO for DekoponIo {
         storage(|df| df.remove(path, df::Durability::DataAndMetadata)).map_err(map_err)
     }
 
-    /// Keeps the `{db}-tshm` shared-memory path out of the engine entirely.
-    /// This is already the trait default; it is stated so an upstream bump
-    /// cannot flip it silently.
+    // This is the trait's default, stated so that a new engine revision can't turn shared memory on
+    // silently.
     fn supports_shared_wal_coordination(&self) -> bool {
         false
     }
 
-    /// Every `durable-files` call completes inline before it returns, so there
-    /// is never outstanding I/O to pump.
+    // Every `durable-files` call completes before it returns, so there is never outstanding I/O to
+    // pump.
     fn step(&self) -> Result<()> {
         Ok(())
     }
@@ -397,8 +353,8 @@ impl IO for DekoponIo {
 
     fn yield_now(&self) {}
 
-    /// `std::thread::sleep` panics "can't sleep" on wasm32-unknown-unknown and
-    /// is reachable from the WAL read-lock backoff.
+    // `std::thread::sleep` panics "can't sleep" on wasm32-unknown-unknown and is reachable from the
+    // WAL read-lock backoff.
     fn sleep(&self, _duration: std::time::Duration) {}
 
     fn file_id(&self, path: &str) -> Result<turso_core::io::FileId> {
@@ -412,8 +368,6 @@ impl IO for DekoponIo {
         }
     }
 }
-
-// ---------- File ----------
 
 pub(crate) struct DekoponFile {
     file: df::File,
@@ -454,9 +408,8 @@ impl File for DekoponFile {
                 let buffer = completion.as_read().buf();
                 let slice = buffer.as_mut_slice();
                 slice[..read].copy_from_slice(&bytes[..read]);
-                // `durable-files` returns available bytes only. The contract
-                // delegates the zero-fill to the adapter, and turso treats an
-                // unfilled tail as a hard short-read error.
+                // `durable-files` returns only the bytes that exist and leaves the zero-fill to its
+                // caller, and Turso treats a short read as a hard error.
                 slice[read..want].fill(0);
                 completion.complete(read as i32);
             }

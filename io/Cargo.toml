@@ -16,4 +16,6 @@ dekopon-provider-sdk.workspace = true
 
 # dekopon-agents/turso, branch `dekopon`. The fork carries only what
 # wasm32-unknown-unknown needs; see that commit for the upstreamable split.
+# The fork declares the two clock functions io/src/lib.rs defines and picks getrandom's custom backend, which src/component.rs registers: check both when the rev moves.
+# No C is compiled in. A lockfile can't show that, since cc is always in it: build with CARGO_PROFILE_RELEASE_STRIP=none, and wasm-tools metadata show must list no clang.
 turso_core = { git = "https://github.com/dekopon-agents/turso", rev = "b4aad334991b5bc8cad9806ec2225bcd3593bfa6", default-features = false, features = ["fs", "uuid"] }

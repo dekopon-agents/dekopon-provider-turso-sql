@@ -1,5 +1,3 @@
-//! Storage-authorized real broker fixture. One compiled registry per test binary;
-//! distinct conversations keep tests isolated while each test's invocations persist.
 #![allow(dead_code, reason = "each suite uses its own part of the fixture")]
 
 use dekopon_broker_host::{
@@ -59,7 +57,6 @@ pub enum TestError {
     Host(String),
     Invocation {
         failure: Box<BrokerInvocationFailure>,
-        /// What the call had already printed when it failed.
         stdout: Vec<u8>,
     },
 }
@@ -104,7 +101,7 @@ pub async fn broker() -> Result<Broker, TestError> {
     broker_for(component).await
 }
 
-/// One component per test binary: the first caller's is the one that is loaded.
+// One component per test binary: the first caller's is the one that is loaded.
 pub async fn broker_for(
     component: fn() -> Result<PathBuf, TestError>,
 ) -> Result<Broker, TestError> {
@@ -132,7 +129,6 @@ pub async fn broker_for(
                 .map_err(host)?,
             );
             REGISTRY_LOADS.fetch_add(1, Ordering::Relaxed);
-            // A test binary has one async initialization. All test tasks use this cached registry.
             Ok::<_, TestError>(Shared {
                 _root: root,
                 root: storage_root,
@@ -166,8 +162,6 @@ fn data_bytes(root: &Path) -> std::io::Result<u64> {
     visit(&root.join("namespaces"), &mut total)?;
     Ok(total)
 }
-/// Every stored database file by path, to show that a call left each byte as it was. The host's
-/// own lock and identity files beside them are left out.
 pub type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 fn read_files(path: &Path, files: &mut Files) -> std::io::Result<()> {
@@ -225,7 +219,6 @@ impl Broker {
             .await
             .map(|(output, _)| output)
     }
-    /// Also returns how many storage calls the host counted for the invocation.
     pub async fn invoke_counting_host_calls(
         &self,
         capability: &str,
@@ -235,7 +228,6 @@ impl Broker {
             .await
             .map(|(output, evidence)| (output, evidence.operations))
     }
-    /// Invokes under a read-only storage grant, with the host's own account of the call.
     pub async fn invoke_read_only(
         &self,
         capability: &str,
@@ -244,8 +236,6 @@ impl Broker {
         self.invoke_inner(capability, input, None, None, StorageAccess::ReadOnly)
             .await
     }
-    /// Storage-backed equivalent of the SDK testkit's `close_stdout_after`: use
-    /// its bounded reader/early-drop strategy but keep the explicit storage grant.
     pub async fn invoke_close_stdout_after(
         &self,
         capability: &str,
@@ -282,8 +272,6 @@ impl Broker {
                 "expected a qualified capability id: {capability}"
             ))
         })?;
-        // Each test, and within it each shipped capability, gets its own fixture conversation,
-        // hence its own durable store. The test component's capabilities share one.
         let store = if provider == "turso" {
             capability.as_str()
         } else {
