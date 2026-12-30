@@ -38,7 +38,9 @@ ones, [give the broker a user of its own](https://github.com/dekopon-agents/deko
 team's notes too, copy the grants from [examples/notes](examples/notes) and put in your own gateway, agent
 and people. A channel with notes is a principal too, `room` there, and needs its own permits.
 
-1. Download the plugin and check it.
+1. Choose one way to install the plugin.
+
+   **By file**, download the plugin and check it.
 
    ```sh
    cd providers
@@ -50,17 +52,18 @@ and people. A channel with notes is a principal too, `room` there, and needs its
    cd ..
    ```
 
-   For a broker that stays up, [install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-turso-sql` by digest instead, with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
-
-2. In `broker.yaml`, add this under `providers:`
+   Add the file to the `providers:` list in `broker.yaml`.
 
    ```yaml
      - providers/turso-sql-provider.wasm
    ```
 
-   and this under `capabilities:`, with its indentation. It needs `read-write` even to look something up.
+   **By digest**, [install](https://dekopon-agents.github.io/providers/ship/#install)
+   `ghcr.io/dekopon-agents/provider-turso-sql` as part of your full `providers.yaml` (keep
+   `cli-probe` for the starter). In `broker.yaml`, replace the `providers:` list with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}`.
+
+2. For either install, add this under `capabilities:` in `broker.yaml`. Even reads need `read-write`.
 
    ```yaml
      turso:
@@ -104,10 +107,17 @@ and people. A channel with notes is a principal too, `room` there, and needs its
    and nothing else. Change both: it can also run
    `turso`, starting with `turso --help`.
 
-5. Check the files, start the broker and the gateway as the starter shows, and ask.
+5. **By file**, run `dekopon-brokerd check broker.yaml`.
+
+   **By digest**, use a private check directory separate from the live store:
 
    ```sh
-   dekopon-brokerd check broker.yaml
+   dekopon-brokerd check broker.yaml --provider-set providers.yaml --store ./provider-check
+   ```
+
+   Start the broker and the gateway as the starter shows, and ask.
+
+   ```sh
    dekopon-gatewayd fauxlack post --from alice --in dalice 'Remember that I take my coffee black.'
    ```
 
