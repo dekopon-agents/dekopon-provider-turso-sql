@@ -1,5 +1,3 @@
-//! A component for `tests/read_only.rs`: one capability that writes the shared database, and may
-//! be cut off before its checkpoint, and one that reads it under a read-only storage grant.
 use dekopon_provider_sdk::provider::{
     Capability, Code, DurableFiles, Failure, Proposal, Provider, Stdout, Storage, Usage,
 };
@@ -95,8 +93,6 @@ impl Capability for Read {
     type Needs = Storage<DurableFiles>;
     type Error = SqlError;
 
-    /// Prints each statement's rows or its refusal, `null` in their place when there is no
-    /// database, and the storage calls that could have changed one.
     fn run(
         input: ReadInput,
         storage: Storage<DurableFiles>,

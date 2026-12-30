@@ -1,12 +1,5 @@
-//! The turso-sql provider, exercised as the component it ships as.
-//!
-//! Everything here runs the real 11 MB component against a real `StorageHost` under the same
-//! `StorageLimits` a deployment runs — 256 KiB per read, 256 B of entropy per call, 16 MiB per
-//! file. The engine's behavior against this host is the thing under test; nothing in `src/` is
-//! reachable natively, because its host imports expand to `unreachable!()` off `wasm32`.
-//!
-//! Multi-thread runtimes throughout: the storage path dispatches to `spawn_blocking`, and a
-//! current-thread runtime deadlocks on a namespace lease.
+// Multi-thread runtimes throughout: storage runs on `spawn_blocking`, and a current-thread runtime
+// deadlocks on a namespace lease.
 
 mod support;
 
@@ -22,7 +15,6 @@ fn exec(statements: &[&str]) -> Value {
     json!({ "statements": statements })
 }
 
-/// Pulls the rows of the n-th statement out of the response envelope.
 fn rows(output: &Value, index: usize) -> Result<&Vec<Value>, TestError> {
     output["results"][index]["rows"]
         .as_array()
@@ -80,7 +72,6 @@ async fn a_statement_that_returns_values_names_its_columns() -> Result<(), TestE
         .await
         .expect("the batch runs");
 
-    // The whole output, so nothing but `results` is printed either.
     assert_eq!(
         output,
         json!({"results": [
@@ -95,7 +86,6 @@ async fn a_statement_that_returns_values_names_its_columns() -> Result<(), TestE
     Ok(())
 }
 
-/// An error at any point leaves stdout a whole object holding the statements that finished.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() -> Result<(), TestError>
 {
@@ -117,7 +107,6 @@ async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() -> R
     let overflows =
         "SELECT abs(x) AS a FROM (SELECT 1 AS x UNION ALL SELECT -9223372036854775807 - 1)";
     for (statements, results, stderr) in [
-        // Refused by the parser, first and later in the call.
         (
             vec!["selec 1"],
             json!([]),
@@ -128,19 +117,16 @@ async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() -> R
             json!([finished]),
             ["statement 2: ", "near \"selec\": syntax error"],
         ),
-        // Refused while running, before any row.
         (
             vec![good, "INSERT INTO n VALUES(1)"],
             json!([finished]),
             ["statement 2: ", "UNIQUE constraint failed"],
         ),
-        // Refused while running, after a row was printed.
         (
             vec![good, overflows],
             json!([finished, {"sql": overflows, "columns": ["a"], "rows": [[1]]}]),
             ["statement 2: ", "overflow"],
         ),
-        // No one statement's fault, and found after all of them ran.
         (
             vec![good, "BEGIN"],
             json!([finished, {"sql": "BEGIN", "rows": []}]),
@@ -164,7 +150,6 @@ async fn a_failed_statement_is_named_and_leaves_the_earlier_results_whole() -> R
     Ok(())
 }
 
-/// A failed statement's error says when it cost the statements before it, and only then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_statement_says_when_its_transaction_was_rolled_back() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -205,7 +190,6 @@ async fn a_failed_statement_says_when_its_transaction_was_rolled_back() -> Resul
             true,
             json!([[1]]),
         ),
-        // What committed before `BEGIN` is kept.
         (
             vec![insert, "BEGIN", "INSERT INTO n VALUES(3)", syntax],
             4,
@@ -220,7 +204,6 @@ async fn a_failed_statement_says_when_its_transaction_was_rolled_back() -> Resul
             true,
             json!([[1], [2]]),
         ),
-        // No transaction was open, so nothing was undone.
         (
             vec![insert, syntax],
             2,
@@ -298,7 +281,6 @@ async fn a_failed_statement_says_when_its_transaction_was_rolled_back() -> Resul
     Ok(())
 }
 
-/// The durability claim: a commit is the invocation transaction, not the guest's `sync`.
 #[tokio::test(flavor = "multi_thread")]
 async fn separate_invocations_share_one_database() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -364,8 +346,8 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() -> R
         .await
         .expect("delete commits");
 
-    // Asserted from the provider's own output rather than from storage evidence, which reports
-    // byte counts only as coarse powers-of-two buckets and can never show an exact zero.
+    // From the provider's own output, because storage evidence reports byte counts only as powers
+    // of two and can never show an exact zero.
     let emptied = broker
         .invoke("turso.exec", exec(&["SELECT count(*) FROM note"]))
         .await
@@ -374,15 +356,9 @@ async fn deleting_every_row_leaves_an_empty_table_for_the_next_invocation() -> R
     Ok(())
 }
 
-/// The regression test this suite exists for.
-///
-/// Turso never checkpoints on its own. Without the `PRAGMA wal_checkpoint(TRUNCATE)` that ends
-/// `exec`, the write-ahead log grows across invocations, and once it passes the 256 KiB the host
-/// allows in one read, every later invocation — including this pure `SELECT` — fails with a
-/// terminal quota error and the namespace is permanently unreadable.
-///
-/// The page size is 64 KiB, so four un-truncated frames already exceed the 256 KiB ceiling. The
-/// twenty write invocations below clear it by a wide margin.
+// Turso never checkpoints on its own. Without the checkpoint that ends a call, the log passes the
+// 256 KiB the host allows in one read, and every later call on that database fails for good, a
+// plain `SELECT` included. After changing `exec`, take the checkpoint out and see this fail.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -411,8 +387,6 @@ async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() -> Resul
         .expect("a plain read still works after twenty write invocations");
     assert_eq!(rows(&output, 0)?[0], json!([20]), "{output}");
 
-    // Corroboration on disk: the namespace holds the database and its log, and their combined
-    // size stays far below what twenty un-truncated 64 KiB frames would have produced.
     let bytes = broker.storage_bytes_added()?;
     assert!(
         bytes < 20 * 64 * 1024,
@@ -421,15 +395,15 @@ async fn the_write_ahead_log_is_truncated_before_each_invocation_ends() -> Resul
     Ok(())
 }
 
-/// A downstream close must not strand committed WAL frames. Without the closing
-/// checkpoint, eight implicit commits exceed the host's 256 KiB read ceiling.
+// A downstream close must not strand committed WAL frames. Without the closing checkpoint, eight
+// implicit commits exceed the host's 256 KiB read ceiling.
 #[tokio::test(flavor = "multi_thread")]
 async fn downstream_close_still_checkpoints_written_rows() -> Result<(), TestError> {
     let broker = broker().await?;
     let mut sql = vec!["CREATE TABLE note(body TEXT)".to_owned()];
     sql.extend((0..8).map(|n| format!("INSERT INTO note(body) VALUES('row-{n}')")));
-    // Larger than pipe buffers; the reader closes after the small write
-    // receipts, while the large SELECT streams, not before the inserts.
+    // Larger than the pipe's buffers, so the reader closes while the large SELECT streams and not
+    // before the inserts.
     sql.push("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<12) SELECT hex(zeroblob(800000)) FROM t".into());
     sql.push("INSERT INTO note(body) VALUES('must-not-run-after-close')".into());
     let error = broker
@@ -482,7 +456,6 @@ async fn malformed_sql_surfaces_the_engine_s_own_message() -> Result<(), TestErr
         .provider_failure()
         .unwrap_or_else(|| panic!("expected a provider failure, got {error}"));
     assert_eq!(status, 1, "{message}");
-    // The engine's own diagnostic, not a generic one: a caller has to be able to fix the SQL.
     assert!(!message.is_empty(), "{message}");
     Ok(())
 }
@@ -503,11 +476,6 @@ async fn an_unknown_capability_is_refused() -> Result<(), TestError> {
     Ok(())
 }
 
-/// The `turso` command word, exercised across the `run-command` export the component actually
-/// ships — the only place the new CLI world is proven on the wire rather than natively.
-///
-/// A proposal is the rewrite, not its result, so the last leg runs the proposal through `invoke`
-/// to close the loop: the word and the capability have to agree about the input shape.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_command_word_renders_help_proposes_and_reads_a_pipe() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -557,7 +525,6 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() -> Result<(),
         .and_then(|sql| sql.strip_suffix('\''))
         .unwrap_or_else(|| panic!("the first example needs no store flag: {first}"));
     assert!(first.starts_with("SELECT "), "{first}");
-    // A new store has no tables, and the example has to answer there too.
     let output = run_sql(&broker, None, "turso.exec", &[first], None).await?;
     assert!(rows(&output, 0)?.is_empty(), "{output}");
 
@@ -629,8 +596,6 @@ async fn the_command_word_renders_help_proposes_and_reads_a_pipe() -> Result<(),
     assert_eq!(capability.as_str(), "turso.exec");
     assert_eq!(input, json!({"statements": [], "stdin_statement": true}));
 
-    // The proposal is authorized on the ordinary path; running it proves the word and the
-    // capability agree about the input shape.
     let output = broker
         .invoke_with_stdin(capability.as_str(), input, Some(b"SELECT 17"))
         .await
@@ -797,13 +762,8 @@ async fn all_three_component_commands_require_durable_files() -> Result<(), Test
     Ok(())
 }
 
-/// The cheap regression gate that runs on every CI run, in place of the benchmarks.
-///
-/// Host calls cross the component boundary, so this is the per-row cost that matters. Note it is
-/// *not* what bounds a batch: the host does not limit calls, and the log's size trips first.
-///
-/// The bounds are loose on purpose. They exist to catch a change that makes the engine flush per
-/// row — the difference between two calls and twenty — not to pin a number that will drift.
+// Loose on purpose: this catches an engine that starts to flush for every row, not a number that
+// drifts.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_calls_stay_near_two_per_inserted_row() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -822,7 +782,6 @@ async fn host_calls_stay_near_two_per_inserted_row() -> Result<(), TestError> {
 
     println!("host calls: floor+1 row = {one}, 200 rows = {many}, marginal = {per_row:.2}/row");
 
-    // The per-invocation floor — open, two pragmas, the checkpoint — is paid whatever the batch.
     assert!(one < 64, "the fixed floor grew to {one} host calls");
     assert!(
         per_row < 4.0,
@@ -831,7 +790,6 @@ async fn host_calls_stay_near_two_per_inserted_row() -> Result<(), TestError> {
     Ok(())
 }
 
-/// Inserts the rows and returns the storage calls the host counted.
 async fn insert_rows(broker: &support::Broker, rows: usize) -> Result<u64, TestError> {
     let statements: Vec<String> = (0..rows)
         .map(|index| format!("INSERT INTO note(body) VALUES('row-{index}')"))
@@ -843,11 +801,8 @@ async fn insert_rows(broker: &support::Broker, rows: usize) -> Result<u64, TestE
         .map(|(_, calls)| calls)
 }
 
-/// These small inserts commit separately. At one 64 KiB page per commit, about 256 commits fill
-/// the log to the default 16 MiB file limit. Multi-page commits fill it sooner.
-///
-/// The quota refusal leaves earlier commits intact. Here the committed pages fit in `main.db`,
-/// so the closing checkpoint can empty the log and the next call can read the rows.
+// At one 64 KiB page for each commit, about 256 commits fill the log to the default 16 MiB file
+// limit.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() -> Result<(), TestError> {
     let broker = broker().await?;
@@ -872,19 +827,16 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() -> Resu
         .await
         .expect_err("a thousand commits fill the log to the file limit");
 
-    // A host-imposed quota refusal, not a provider-declared failure.
     assert_eq!(error.provider_failure(), None, "{error}");
     assert!(
         error.to_string().contains("quota"),
         "expected a quota refusal, got {error}"
     );
 
-    // Each completed insert here committed on its own, so we can count them on stdout.
     let output: Value = serde_json::from_slice(error.stdout()).expect("stdout is whole");
     let committed = output["results"].as_array().expect("results").len();
     assert!((1..1000).contains(&committed), "{committed} committed");
 
-    // The log was emptied, or this many pages would be far past what one read may return.
     let bytes = broker.storage_bytes_added()?;
     assert!(bytes < 1024 * 1024, "{bytes} durable bytes remain");
 
@@ -903,8 +855,8 @@ async fn an_oversized_batch_is_refused_and_keeps_what_it_had_committed() -> Resu
     Ok(())
 }
 
-/// One blob per 64 KiB leaf page. Seed a fresh store each time, since a failed
-/// checkpoint can leave too much log for a later call to read.
+// A fresh store each time, since a failed checkpoint can leave too much log for a later call to
+// read.
 async fn checkpoint_over_quota(tail: &[&str]) -> Result<Value, TestError> {
     let broker = broker().await?;
     let insert = "INSERT INTO note VALUES(zeroblob(60000))";
@@ -952,7 +904,6 @@ async fn a_failed_checkpoint_does_not_claim_a_rolled_back_insert_was_saved() -> 
     Ok(())
 }
 
-/// In one transaction the same thousand small inserts can share pages and fit in the log.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot()
 -> Result<(), TestError> {
@@ -980,8 +931,8 @@ async fn one_explicit_transaction_fits_a_bulk_load_that_implicit_commits_cannot(
     Ok(())
 }
 
-/// `prepare` compiles only the first command and stops at the next token after `;`, so a second
-/// statement in one argument or one pipe would be dropped while the call reported success.
+// `prepare` compiles only the first command, so a second statement in one argument or one pipe
+// would be dropped while the call reported success.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_statement_after_a_semicolon_is_refused_before_anything_runs()
 -> Result<(), TestError> {

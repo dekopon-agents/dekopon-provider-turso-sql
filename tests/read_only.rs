@@ -1,8 +1,3 @@
-//! `with_database_read_only`, driven through the real broker under a read-only storage grant.
-//!
-//! The capabilities live in `tests/component`, which this suite builds itself: the shipped
-//! provider only ever writes. Its writer and reader share one durable store per test.
-
 mod support;
 
 use dekopon_broker_host::BrokerHostError;
@@ -57,7 +52,6 @@ async fn write(broker: &Broker, statements: &[&str]) -> Result<(), TestError> {
     Ok(())
 }
 
-/// Commits `statements`, then traps before `with_database` reaches its checkpoint.
 async fn write_cut_off(broker: &Broker, statements: &[&str]) -> Result<(), TestError> {
     let input = json!({ "statements": statements, "cut_off": true });
     let error = broker
@@ -73,8 +67,6 @@ async fn write_cut_off(broker: &Broker, statements: &[&str]) -> Result<(), TestE
     Ok(())
 }
 
-/// Runs `statements` read-only and checks, by the adapter's counters, the host's evidence and
-/// the stored bytes, that nothing was changed.
 async fn read(broker: &Broker, statements: &[&str]) -> Result<Value, TestError> {
     let before = broker.stored_files()?;
     let (output, evidence) = broker
@@ -89,7 +81,6 @@ async fn read(broker: &Broker, statements: &[&str]) -> Result<Value, TestError> 
     Ok(output["results"].clone())
 }
 
-/// Whether a write-ahead log with frames in it is on disk, by its magic number.
 fn has_log(files: &Files) -> bool {
     files
         .values()
@@ -124,7 +115,6 @@ async fn rows_a_cut_off_writer_left_in_the_log_are_read_and_the_log_stays() -> R
     added.retain(|path, bytes| before.get(path) != Some(bytes));
     assert!(has_log(&added), "the writer left its log behind");
 
-    // `read` compares every stored byte, the log's included; a second read finds it again.
     for _ in 0..2 {
         let results = read(&broker, &["SELECT body FROM note"]).await?;
         assert_eq!(results, json!([{"rows": [["in the log"]]}]));
@@ -141,7 +131,6 @@ async fn a_database_never_created_is_told_apart_from_a_failure() -> Result<(), T
     let broker = broker_for(build).await?;
     assert_eq!(read(&broker, &["SELECT 1"]).await?, Value::Null);
 
-    // A writer that opened the database and wrote nothing leaves an empty one, which is there.
     write(&broker, &["SELECT 1"]).await?;
     let results = read(&broker, &["SELECT body FROM note"]).await?;
     assert_eq!(

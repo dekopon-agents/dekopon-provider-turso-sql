@@ -1,4 +1,3 @@
-//! Turso SQL component entry points and broker-facing SQL output.
 use crate::io;
 
 use clap::Parser;
@@ -17,6 +16,7 @@ use std::{
     sync::Arc,
 };
 
+// Plain VACUUM rewrites the whole file within one call's budget, and VACUUM INTO opens its copy on a hardcoded platform IO, not ours.
 const REFUSED: [&str; 1] = ["vacuum"];
 const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 
@@ -217,8 +217,6 @@ fn exec(
     result.and(write(out, end))
 }
 
-/// Makes sure the transaction a failed statement ran in is rolled back, and returns what its
-/// error adds about that.
 fn roll_back(connection: &Arc<Connection>) -> String {
     // Still open after most errors. After others, an integer overflow or a failed
     // `INSERT OR ROLLBACK` among them, the engine has already rolled it back.
@@ -267,8 +265,6 @@ fn statements_of(input: &ExecInput) -> Result<Vec<String>, ExecError> {
     Ok(statements)
 }
 
-/// Prints one statement's result. A statement that fails before its first row prints nothing;
-/// one that fails later has its object closed after the rows it already printed.
 fn run(
     connection: &Arc<Connection>,
     engine: &Arc<dyn IO>,
@@ -362,8 +358,8 @@ fn sql_to_json(value: &SqlValue) -> Value {
     }
 }
 
-// Only the provider owns these linker-wide entropy symbols. An adapter-only
-// consumer supplies its own registrations and export! entry points.
+// Only the provider owns these linker-wide entropy symbols: a consumer of the adapter registers its
+// own.
 fn dekopon_entropy(dest: &mut [u8]) -> std::result::Result<(), getrandom02::Error> {
     if io::fill_entropy(dest) == dest.len() {
         Ok(())
